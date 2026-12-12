@@ -120,6 +120,7 @@ std::atomic_bool addressEditingForInput{};
 std::atomic_bool textInputForInput{};
 std::atomic_bool multiplayerForInput{};
 std::atomic_bool blockPauseKeysForInput{};   // hide Esc and M from the game (pause menu and map)
+std::atomic_bool pauseMenuInputLockForInput{};   // pause menu open: freeze the camera and player movement
 std::array<std::atomic_bool, 256> consumedMenuKeys{};
 HHOOK menuKeyboardHook{};
 HHOOK menuMouseHook{};
@@ -1684,8 +1685,8 @@ public:
         if (npcSyncEnabled_) log(log_, "Host-authoritative NPC sync enabled by RDRCoop.ini");
         if (propSyncEnabled_) log(log_, "Host-authoritative prop sync enabled by RDRCoop.ini");
         pauseMode_ = std::clamp(
-            static_cast<int>(GetPrivateProfileIntA("Pause", "Mode", 1, ini_.c_str())), 0, 2);
-        log(log_, "Pause mode %d (0 = game default, 1 = no pause while online, 2 = keep the world running)",
+            static_cast<int>(GetPrivateProfileIntA("Pause", "Mode", 2, ini_.c_str())), 0, 2);
+        log(log_, "Pause mode %d (0 = game default, 1 = hide Esc/M while online, 2 = menu opens and the world keeps running)",
             pauseMode_);
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
@@ -1727,7 +1728,7 @@ public:
             const bool dead = native<BOOL>(N::IsDead, local) != FALSE;
             if (dead && !localDead_) network_.queueEvent(EventKind::Died, 0, 0);
             localDead_ = dead;
-            if (network_.connected() && now >= nextShotEvent_ && !uiCapturesInput() &&
+            if (network_.connected() && now >= nextShotEvent_ && !uiCapturesInput() && !pausedRaw &&
                 weaponDrawn(local) && native<BOOL>(N::LeftMouse)) {
                 const auto weapon = native<int>(N::WeaponInHand, local);
                 if (knownWeapon(static_cast<i16>(weapon))) {
@@ -1784,6 +1785,11 @@ public:
         // menu opened by other means, such as losing focus, can still be closed).
         blockPauseKeysForInput.store(pauseMode_ == 1 && online && local && !cutscene && !pausedRaw,
                                      std::memory_order_relaxed);
+        // Mode 2 keeps the world running behind the pause menu. SET_PLAYER_CONTROL is not enough
+        // there (the unpause restores control), so the DirectInput gate also hides the mouse
+        // movement and every key the menu does not use from the game.
+        pauseMenuInputLockForInput.store(pauseMode_ == 2 && online && local && pausedRaw,
+                                         std::memory_order_relaxed);
     }
 
 private:
@@ -2336,7 +2342,7 @@ private:
     std::size_t row_{};
     bool hud_{}, replaceAddress_{true}, replaceName_{true}, chatOpen_{}, switched_{}, lastConnected_{};
     bool gameInputLocked_{}, playerWasControllable_{};
-    int pauseMode_{1}, pauseLogs_{}, pauseTransitionLogs_{};
+    int pauseMode_{2}, pauseLogs_{}, pauseTransitionLogs_{};
     bool lastPausedRaw_{};
 };
 
@@ -2507,6 +2513,7 @@ constexpr GUID DiIidDirectInput8A{0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D,
 constexpr GUID DiIidDirectInput8W{0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
 constexpr GUID DiGuidSysKeyboard{0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr DWORD DiDeviceTypeKeyboard = 0x13;
+constexpr DWORD DiDeviceTypeMouse = 0x12;
 constexpr std::size_t DiKeyEscape = 0x01, DiKeyM = 0x32;   // DirectInput scan codes
 
 void** diVtables[2]{};
@@ -2517,6 +2524,7 @@ std::atomic<int> diGateState{};   // 0 not installed, 1 installed, -1 failed
 std::atomic<int> diGateStep{};
 std::atomic<DWORD> diGateError{};
 std::atomic<unsigned> diStateReads{}, diStateHidden{}, diDataCalls{}, diDataHidden{};
+std::atomic<unsigned> diPauseKeysLocked{}, diPauseMouseLocked{};
 
 bool keyboardHiddenFromGame() {
     return menuVisibleForInput.load(std::memory_order_relaxed) ||
@@ -2536,9 +2544,39 @@ bool diIsKeyboard(void* device) {
            (caps.devType & 0xFF) == DiDeviceTypeKeyboard;
 }
 
+bool diIsMouse(void* device) {
+    DiDevCaps caps{};
+    caps.size = sizeof(caps);
+    const auto getCapabilities =
+        reinterpret_cast<DiGetCapabilitiesFn>((*reinterpret_cast<void***>(device))[3]);
+    return SUCCEEDED(getCapabilities(device, &caps)) && (caps.devType & 0xFF) == DiDeviceTypeMouse;
+}
+
+// DirectInput scan codes the pause menu uses: Esc, Backspace, Tab, Enter, keypad Enter, Home, End,
+// the arrows and Page Up/Down. Everything else belongs to the player and is hidden meanwhile.
+bool diKeyUsedByPauseMenu(std::size_t key) {
+    switch (key) {
+    case 0x01: case 0x0E: case 0x0F: case 0x1C: case 0x9C:
+    case 0xC7: case 0xCF: case 0xC8: case 0xD0: case 0xCB: case 0xCD: case 0xC9: case 0xD1:
+        return true;
+    default:
+        return false;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE diHookedGetDeviceState(void* device, DWORD size, LPVOID data) {
     const HRESULT result = diRealGetDeviceState[diSlotOf(device)](device, size, data);
-    if (FAILED(result) || size != 256 || !data) return result;   // 256 bytes = keyboard state
+    if (FAILED(result) || !data) return result;
+    if (size != 256) {   // 256 bytes = keyboard state; 16/20 bytes = DIMOUSESTATE(2): lX, lY, lZ, buttons
+        if ((size == 16 || size == 20) &&
+            pauseMenuInputLockForInput.load(std::memory_order_relaxed) && diIsMouse(device)) {
+            auto* axes = static_cast<LONG*>(data);
+            axes[0] = 0;   // lX
+            axes[1] = 0;   // lY
+            diPauseMouseLocked.fetch_add(1, std::memory_order_relaxed);
+        }
+        return result;
+    }
     diStateReads.fetch_add(1, std::memory_order_relaxed);
     auto* keys = static_cast<BYTE*>(data);
     const bool hidden = keyboardHiddenFromGame();
@@ -2556,6 +2594,11 @@ HRESULT STDMETHODCALLTYPE diHookedGetDeviceState(void* device, DWORD size, LPVOI
     if (blockPauseKeysForInput.load(std::memory_order_relaxed)) {
         keys[DiKeyEscape] = 0;
         keys[DiKeyM] = 0;
+    }
+    if (pauseMenuInputLockForInput.load(std::memory_order_relaxed)) {
+        for (std::size_t i = 0; i < 256; ++i)
+            if (!diKeyUsedByPauseMenu(i)) keys[i] = 0;
+        diPauseKeysLocked.fetch_add(1, std::memory_order_relaxed);
     }
     return result;
 }
@@ -2691,7 +2734,7 @@ void scriptMain() {
     Gameplay game(root);
     DWORD lastHookError{};
     int lastLowLevelState{}, lastGateState{};
-    bool loggedStateRead{}, loggedStateHidden{}, loggedDataCall{}, loggedDataHidden{}, loggedSwallow{};
+    bool loggedStateRead{}, loggedStateHidden{}, loggedDataCall{}, loggedDataHidden{}, loggedSwallow{}, loggedPauseKeys{}, loggedPauseMouse{};
     startLowLevelHook();
     installDirectInputGate();
     for (;;) {
@@ -2736,6 +2779,14 @@ void scriptMain() {
         if (!loggedDataHidden && diDataHidden.load(std::memory_order_relaxed)) {
             loggedDataHidden = true;
             log(root / L"RDRCoop.log", "DirectInput: buffered keyboard events dropped (HUD or chat open)");
+        }
+        if (!loggedPauseKeys && diPauseKeysLocked.load(std::memory_order_relaxed)) {
+            loggedPauseKeys = true;
+            log(root / L"RDRCoop.log", "DirectInput: player keys hidden while the pause menu is open");
+        }
+        if (!loggedPauseMouse && diPauseMouseLocked.load(std::memory_order_relaxed)) {
+            loggedPauseMouse = true;
+            log(root / L"RDRCoop.log", "DirectInput: mouse movement hidden while the pause menu is open");
         }
         if (!loggedSwallow) {
             const int swallowed = lowLevelFirstSwallowed.load(std::memory_order_relaxed);

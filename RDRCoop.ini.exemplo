@@ -5,7 +5,7 @@ Server=127.0.0.1
 [Pause]
 ; 0 = pausa normal do jogo
 ; 1 = tenta esconder Esc/M do jogo quando online (nao bloqueia 100%)
-; 2 = experimento: chama UNPAUSE_GAME com o menu aberto, para o mundo continuar rodando
+; 2 (padrao) = o menu abre, o mundo continua rodando e camera/movimento ficam travados
 Mode=2
 [Sync]
 Doors=0
