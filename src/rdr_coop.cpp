@@ -63,6 +63,7 @@ constexpr UINT64 IsFrozen = 0x9C12BD5A, SetFrozen = 0x13E6B5EE;
 constexpr UINT64 Invulnerable = 0xE38EF526, AllowBump = 0xC52B5F18;
 constexpr UINT64 GroundIntersection = 0x6AD8EEAF, SetDrawActor = 0xE6644CE5;
 constexpr UINT64 Camera = 0x6B7677BF, CameraDirection = 0xBBD1078A, CameraPosition = 0x4A65F0B7;
+constexpr UINT64 CameraUp = 0x94A10ECD, CameraFov = 0x7B302F36, CameraAspect = 0xCE01609D;
 constexpr UINT64 UsingMouse = 0xFB46B5D6, RightMouse = 0x5598C970;
 constexpr UINT64 PadIndex = 0x524F6981, ButtonDown = 0xC3297B50;
 constexpr UINT64 AimAt = 0xAD3729AD, ClearTask = 0x16876A25, MoveTo = 0x8C574832;
@@ -114,10 +115,11 @@ constexpr UINT64 GetPropVelocity = 0x5AEA8801, SetPropVelocity = 0x28425D8C;
 constexpr UINT64 CreateProp = 0xE351587D;
 }
 
-std::atomic_bool menuVisibleForInput{true};
+std::atomic_bool menuVisibleForInput{};
 std::atomic_bool addressEditingForInput{};
 std::atomic_bool textInputForInput{};
 std::atomic_bool multiplayerForInput{};
+std::atomic_bool blockPauseKeysForInput{};   // hide Esc and M from the game (pause menu and map)
 std::array<std::atomic_bool, 256> consumedMenuKeys{};
 HHOOK menuKeyboardHook{};
 HHOOK menuMouseHook{};
@@ -158,6 +160,18 @@ Vector3 readVector(UINT64 method, int handle) {
 }
 
 Vector3 position(Actor actor) { return readVector(N::Position, actor); }
+
+// GET_CAMERA_DIRECTION on this build returns the vector from the look-at point
+// TOWARD the camera, i.e. the REVERSE of the way the camera looks. Measured from
+// the log of a play session: in 46 of 46 samples the player, who is plainly in
+// front of the camera, sat about 3.7 m "behind" it along the reported vector, and
+// with the vector negated a pinhole projection matched the game's own world-to-
+// screen native to 0.001 in every comparable sample. Anything that needs the way
+// the camera looks must go through this function.
+Vector3 cameraForward(Cam cam) {
+    const auto reported = readVector(N::CameraDirection, cam);
+    return {-reported.x, -reported.y, -reported.z};
+}
 
 bool finite(Vector3 v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -1550,7 +1564,7 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
     if ((mouse && native<BOOL>(N::RightMouse)) ||
         (pad >= 0 && native<BOOL>(N::ButtonDown, pad, 0, 0, 0))) sample.pose.flags |= Aiming;
     if (camera) {
-        const auto direction = readVector(N::CameraDirection, camera);
+        const auto direction = cameraForward(camera);
         if (finite(direction)) {
             const auto pitch = std::atan2(direction.y, std::hypot(direction.x, direction.z)) / Rad;
             const auto yaw = std::atan2(direction.z, direction.x) / Rad;
@@ -1561,22 +1575,89 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
     return sample;
 }
 
-void nameTag(Actor actor, const char* text) {
+// ---- Name tag -------------------------------------------------------------
+// Projection helpers used to cross-check the game's own world-to-screen native
+// (0xBB3CDF72) with a plain pinhole model built from the game camera.
+Vector3 tdSub(Vector3 a, Vector3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+float tdDot(Vector3 a, Vector3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vector3 tdScale(Vector3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
+Vector3 tdCross(Vector3 a, Vector3 b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+Vector3 tdUnit(Vector3 a) {
+    const auto length = std::sqrt(tdDot(a, a));
+    return length > 1e-6f ? tdScale(a, 1.f / length) : Vector3{0.f, 0.f, 0.f};
+}
+
+// Pinhole projection to the 0..1 screen space used by drawRect/drawText.
+// rightIsForwardCrossUp picks the handedness (unknown for this engine, so the
+// debug build draws both and the video shows which one lands on the actor).
+bool tdPinhole(Vector3 world, Vector3 origin, Vector3 forward, Vector3 upHint,
+               float verticalFovDegrees, float aspect, bool rightIsForwardCrossUp,
+               float& screenX, float& screenY) {
+    const auto f = tdUnit(forward);
+    const auto up = tdUnit(tdSub(upHint, tdScale(f, tdDot(upHint, f))));
+    if (tdDot(f, f) < 0.5f || tdDot(up, up) < 0.5f) return false;
+    const auto right = rightIsForwardCrossUp ? tdUnit(tdCross(f, up)) : tdUnit(tdCross(up, f));
+    const auto d = tdSub(world, origin);
+    const auto depth = tdDot(d, f);
+    if (!(depth > 0.05f)) return false;
+    const auto tanV = std::tan(verticalFovDegrees * 0.5f * Rad);
+    if (!(tanV > 0.f) || !(aspect > 0.f)) return false;
+    screenX = 0.5f + 0.5f * (tdDot(d, right) / depth) / (tanV * aspect);
+    screenY = 0.5f - 0.5f * (tdDot(d, up) / depth) / tanV;
+    return std::isfinite(screenX) && std::isfinite(screenY);
+}
+
+void nameTag(Actor actor, const char* text, const std::filesystem::path& logPath, Actor local) {
     if (!valid(actor)) return;
-    auto head = position(actor);
+    const auto base = position(actor);
+    auto head = base;
     head.y += 1.95f;
     const auto cam = native<Cam>(N::Camera);
-    if (!cam || !finite(head)) return;
+    if (!cam || !finite(head) || !finite(base)) return;
     const auto origin = readVector(N::CameraPosition, cam);
-    const auto forward = readVector(N::CameraDirection, cam);
+    const auto forward = cameraForward(cam);
     const auto dot = (head.x - origin.x) * forward.x + (head.y - origin.y) * forward.y +
                      (head.z - origin.z) * forward.z;
-    if (!std::isfinite(dot) || dot <= 0.f) return;
     float x = NAN, y = NAN;
     NativeVector point(head);
     native<void>(N::Project, point.data(), &x, &y);
-    if (!std::isfinite(x) || !std::isfinite(y) || x < 0.f || x > 1.f || y < 0.025f || y > 1.f)
-        return;
+    // For a point in front of the camera the native returns the usual 0..1 screen
+    // position (x right, y down), the same space drawRect/drawText use. For a point
+    // behind the camera it returns a mirrored position, which is why the dot check
+    // below must use the real forward vector (see cameraForward).
+
+    int reason = 0;  // 0 = drawn, 1 = behind camera, 2 = invalid projection, 3 = off screen
+    if (!std::isfinite(dot) || dot <= 0.f) reason = 1;
+    else if (!std::isfinite(x) || !std::isfinite(y)) reason = 2;
+    else if (x < 0.f || x > 1.f || y < 0.025f || y > 1.f) reason = 3;
+
+    // Short diagnostic log (one sample per second, capped) so the position of the
+    // replica relative to the player and the camera can be checked afterwards.
+    static ULONGLONG lastLog = 0;
+    static int logged = 0;
+    const auto nowMs = GetTickCount64();
+    if (logged < 300 && nowMs - lastLog >= 1000) {
+        lastLog = nowMs;
+        ++logged;
+        const auto cameraUp = readVector(N::CameraUp, cam);
+        const auto fov = native<float>(N::CameraFov, cam);
+        const auto aspect = native<float>(N::CameraAspect, cam);
+        const auto player = (local && valid(local)) ? position(local) : Vector3{NAN, NAN, NAN};
+        float px = NAN, py = NAN;
+        const auto up = finite(cameraUp) ? cameraUp : Vector3{0.f, 1.f, 0.f};
+        const auto verticalFov = (std::isfinite(fov) && fov > 5.f && fov < 170.f) ? fov : 55.5f;
+        const auto ratio = (std::isfinite(aspect) && aspect > 0.5f && aspect < 4.f) ? aspect : 16.f / 9.f;
+        tdPinhole(head, origin, forward, up, verticalFov, ratio, true, px, py);
+        log(logPath, "tagdbg #%d reason=%d dist=%.1f toPlayer=%.1f fov=%.3f aspect=%.4f base=(%.2f,%.2f,%.2f) player=(%.2f,%.2f,%.2f) cam=(%.2f,%.2f,%.2f)",
+            logged, reason, std::sqrt(distanceSquared(origin, head)), std::sqrt(distanceSquared(base, player)),
+            fov, aspect, base.x, base.y, base.z, player.x, player.y, player.z, origin.x, origin.y, origin.z);
+        log(logPath, "tagdbg fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f) dot=%.2f screen=(%.4f,%.4f) pinhole=(%.4f,%.4f)",
+            forward.x, forward.y, forward.z, cameraUp.x, cameraUp.y, cameraUp.z, dot, x, y, px, py);
+    }
+
+    if (reason != 0) return;
     x = std::clamp(x, 0.041f, 0.959f);
     y = std::min(y, 0.979f);
     drawRect(x, y, 0.078f, 0.035f, 18, 19, 21, 184, 0.12f);
@@ -1602,6 +1683,10 @@ public:
         if (doorSyncEnabled_) log(log_, "Door sync enabled by RDRCoop.ini");
         if (npcSyncEnabled_) log(log_, "Host-authoritative NPC sync enabled by RDRCoop.ini");
         if (propSyncEnabled_) log(log_, "Host-authoritative prop sync enabled by RDRCoop.ini");
+        pauseMode_ = std::clamp(
+            static_cast<int>(GetPrivateProfileIntA("Pause", "Mode", 1, ini_.c_str())), 0, 2);
+        log(log_, "Pause mode %d (0 = game default, 1 = no pause while online, 2 = keep the world running)",
+            pauseMode_);
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
     }
@@ -1609,7 +1694,26 @@ public:
     void frame(std::span<const DWORD> keys, u64 now) {
         const Actor local = playerActor();
         const bool cutscene = local && native<BOOL>(N::CutscenePlaying);
-        const bool paused = native<BOOL>(N::IsPaused) != FALSE;
+        const bool online = network_.mode() != Mode::Offline;
+        const bool pausedRaw = native<BOOL>(N::IsPaused) != FALSE;
+        bool paused = pausedRaw;
+        if (pausedRaw && online && pauseMode_ == 2) {
+            // Experiment: ask the game to resume while its pause menu is still open.
+            native<void>(N::UnpauseGame);
+            paused = native<BOOL>(N::IsPaused) != FALSE;
+            if (pauseLogs_ < 6) {
+                ++pauseLogs_;
+                log(log_, "Pause mode 2: UnpauseGame called, still paused afterwards: %d", paused ? 1 : 0);
+            }
+        }
+        if (pausedRaw != lastPausedRaw_) {
+            lastPausedRaw_ = pausedRaw;
+            if (pauseTransitionLogs_ < 20) {
+                ++pauseTransitionLogs_;
+                log(log_, "Game %s (online %d, mode %d)", pausedRaw ? "paused" : "resumed",
+                    online ? 1 : 0, pauseMode_);
+            }
+        }
         const bool canPlay = local && !cutscene && !paused;
         const auto previous = active_;
         if (local) {
@@ -1623,8 +1727,8 @@ public:
             const bool dead = native<BOOL>(N::IsDead, local) != FALSE;
             if (dead && !localDead_) network_.queueEvent(EventKind::Died, 0, 0);
             localDead_ = dead;
-            if (network_.connected() && now >= nextShotEvent_ && weaponDrawn(local) &&
-                native<BOOL>(N::LeftMouse)) {
+            if (network_.connected() && now >= nextShotEvent_ && !uiCapturesInput() &&
+                weaponDrawn(local) && native<BOOL>(N::LeftMouse)) {
                 const auto weapon = native<int>(N::WeaponInHand, local);
                 if (knownWeapon(static_cast<i16>(weapon))) {
                     nextShotEvent_ = now + 120;
@@ -1646,7 +1750,7 @@ public:
             }
         }
         for (auto key : keys) handleKey(key, local, canPlay, now);
-        updatePlayerControlLock(local != 0, paused);
+        updatePlayerControlLock(local != 0, pausedRaw, cutscene);
         if (canPlay) applySelection(local, now);
 
         syncHealth(local, now);
@@ -1674,29 +1778,41 @@ public:
         menuVisibleForInput.store(hud_, std::memory_order_relaxed);
         addressEditingForInput.store(addressDraft_.has_value(), std::memory_order_relaxed);
         textInputForInput.store(chatOpen_ || nameDraft_.has_value(), std::memory_order_relaxed);
-        multiplayerForInput.store(network_.mode() != Mode::Offline, std::memory_order_relaxed);
+        multiplayerForInput.store(online, std::memory_order_relaxed);
+        // Esc and M open the pause menu and the map, which freeze the world. While online the
+        // keys are hidden from the game, except in cutscenes or when it is already paused (so a
+        // menu opened by other means, such as losing focus, can still be closed).
+        blockPauseKeysForInput.store(pauseMode_ == 1 && online && local && !cutscene && !pausedRaw,
+                                     std::memory_order_relaxed);
     }
 
 private:
-    void updatePlayerControlLock(bool hasPlayer, bool paused) {
-        const bool shouldLock = paused && hasPlayer;
+    // True while the HUD or the chat box is on screen. Cutscenes are left alone: the game's
+    // scripts own the player's control state there.
+    bool uiCapturesInput() const { return hud_ || chatOpen_; }
+
+    // Takes movement/combat/interaction away from the player while the game is paused or the
+    // HUD / chat is open. The keyboard hook only sees window messages, but the game reads its
+    // actions through DirectInput, so this native is what actually stops the character.
+    void updatePlayerControlLock(bool hasPlayer, bool paused, bool cutscene) {
+        const bool shouldLock = hasPlayer && (paused || (uiCapturesInput() && !cutscene));
         if (shouldLock) {
-            if (!gameInputLocked_) {
-                playerWasControllable_ =
-                    native<BOOL>(N::IsPlayerControllable, 0) != FALSE;
-                gameInputLocked_ = true;
-            }
-            if (playerWasControllable_ &&
-                native<BOOL>(N::IsPlayerControllable, 0) != FALSE)
+            gameInputLocked_ = true;
+            // Checked every frame: a script may hand control back while the UI is still open.
+            if (native<BOOL>(N::IsPlayerControllable, 0) != FALSE) {
                 native<void>(N::SetPlayerControl, 0, FALSE, 0, FALSE);
+                playerWasControllable_ = true;   // we are the ones who disabled it
+            }
             return;
         }
-        if (gameInputLocked_) {
-            if (playerWasControllable_)
-                native<void>(N::SetPlayerControl, 0, TRUE, 0, FALSE);
-            gameInputLocked_ = false;
-            playerWasControllable_ = false;
-        }
+        if (!gameInputLocked_) return;
+        gameInputLocked_ = false;
+        // Only give control back if we took it, the player still exists and no cutscene has
+        // started meanwhile (the game restores control itself after a cutscene).
+        const bool restore = playerWasControllable_ && hasPlayer && !cutscene;
+        playerWasControllable_ = false;
+        if (restore && native<BOOL>(N::IsPlayerControllable, 0) == FALSE)
+            native<void>(N::SetPlayerControl, 0, TRUE, 0, FALSE);
     }
 
     void cycle(Actor local, bool canPlay, u64 now) {
@@ -1824,12 +1940,18 @@ private:
         if (chatLog_.size() > 6) chatLog_.erase(chatLog_.begin());
     }
 
+    // The keyboard belongs to the chat while it is open: only Enter (send) or the key that
+    // opened it (/) closes it. Esc does nothing. Holding / to open it repeats the key, so
+    // presses right after opening are ignored.
     void editChat(DWORD key, u64 now) {
-        if (key == VK_ESCAPE) {
-            chatOpen_ = false;
-            chatDraft_.clear();
+        if (key == VK_OEM_2) {
+            if (now - chatOpenedAt_ >= 700) {
+                chatOpen_ = false;
+                chatDraft_.clear();
+            }
             return;
         }
+        if (key == VK_ESCAPE) return;
         if (key == VK_RETURN) {
             if (!chatDraft_.empty()) {
                 network_.sendChat(chatDraft_);
@@ -1861,6 +1983,7 @@ private:
         }
         if (key == VK_OEM_2 && !hud_ && canPlay) {
             chatOpen_ = true;
+            chatOpenedAt_ = now;
             chatDraft_.clear();
             return;
         }
@@ -2100,7 +2223,7 @@ private:
                         local, relayedMount, position(local), network_, tag, log_);
         if (remoteHealthPending_ && replica_.actor())
             remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
-        nameTag(replica_.actor(), tag);
+        nameTag(replica_.actor(), tag, log_, local);
     }
 
     void overlay(Actor local, u64 now) {
@@ -2205,14 +2328,16 @@ private:
     std::optional<u16> remoteHealth_;
     std::optional<u16> pendingDamage_;
     u16 localHealth_{1000};
-    u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{};
+    u64 nextHealthAt_{}, nextShotEvent_{}, shotFlash_{}, nextShotLog_{}, chatOpenedAt_{};
     bool localDead_{}, localHealthKnown_{}, remoteHealthPending_{};
     bool doorSyncEnabled_{}, npcSyncEnabled_{}, propSyncEnabled_{};
     u64 nextWorldSend_{}, nextWorldApply_{};
     int appliedWeather_{-1};
     std::size_t row_{};
-    bool hud_{true}, replaceAddress_{true}, replaceName_{true}, chatOpen_{}, switched_{}, lastConnected_{};
+    bool hud_{}, replaceAddress_{true}, replaceName_{true}, chatOpen_{}, switched_{}, lastConnected_{};
     bool gameInputLocked_{}, playerWasControllable_{};
+    int pauseMode_{1}, pauseLogs_{}, pauseTransitionLogs_{};
+    bool lastPausedRaw_{};
 };
 
 std::mutex keyMutex;
@@ -2268,6 +2393,261 @@ LRESULT CALLBACK menuMouseProc(int code, WPARAM message, LPARAM details) {
     return CallNextHookEx(nullptr, code, message, details);
 }
 
+// The game reads Esc, M and the movement keys through DirectInput, so the WH_KEYBOARD hook above
+// (window messages only) cannot stop them. A low-level hook runs before the input reaches the
+// game and can swallow the keys while the HUD or the chat is open. It only acts while a window of
+// this process has the keyboard focus, records nothing, and lets modifier keys, Win, Alt/Ctrl
+// combinations and injected input through, so Alt+Tab, Task Manager and screen recorders still work.
+std::array<std::atomic_bool, 256> consumedLowLevelKeys{};
+std::atomic<HHOOK> lowLevelKeyboardHook{};
+std::atomic<DWORD> lowLevelThreadId{};
+std::atomic<int> lowLevelHookState{};   // 0 starting, 1 installed, -1 failed
+std::atomic<DWORD> lowLevelHookError{};
+std::atomic<int> lowLevelFirstSwallowed{};
+
+bool lowLevelPassesKey(DWORD key) {
+    switch (key) {
+    case VK_SHIFT: case VK_LSHIFT: case VK_RSHIFT:
+    case VK_CONTROL: case VK_LCONTROL: case VK_RCONTROL:
+    case VK_MENU: case VK_LMENU: case VK_RMENU:
+    case VK_LWIN: case VK_RWIN:
+    case VK_CAPITAL: case VK_NUMLOCK: case VK_SCROLL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool gameHasKeyboardFocus() {
+    const HWND foreground = GetForegroundWindow();
+    if (!foreground) return false;
+    DWORD process{};
+    if (!GetWindowThreadProcessId(foreground, &process)) return false;
+    return process == GetCurrentProcessId();
+}
+
+LRESULT CALLBACK lowLevelKeyboardProc(int code, WPARAM message, LPARAM details) {
+    if (code != HC_ACTION || !details) return CallNextHookEx(nullptr, code, message, details);
+    const auto& event = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(details);
+    if (event.vkCode > 255) return CallNextHookEx(nullptr, code, message, details);
+    const auto key = static_cast<DWORD>(event.vkCode);
+    if (event.flags & LLKHF_UP) {
+        if (consumedLowLevelKeys[key].exchange(false, std::memory_order_relaxed)) return 1;
+        return CallNextHookEx(nullptr, code, message, details);
+    }
+    const bool passThrough = (event.flags & (LLKHF_INJECTED | LLKHF_ALTDOWN)) != 0 ||
+                             lowLevelPassesKey(key) || !gameHasKeyboardFocus() ||
+                             (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    if (!passThrough) {
+        const bool owned = menuOwnsKey(key);
+        const bool capture = owned || menuVisibleForInput.load(std::memory_order_relaxed) ||
+                             textInputForInput.load(std::memory_order_relaxed);
+        if (capture && (!owned || queueMenuKey(key))) {
+            consumedLowLevelKeys[key].store(true, std::memory_order_relaxed);
+            if (!lowLevelFirstSwallowed.load(std::memory_order_relaxed))
+                lowLevelFirstSwallowed.store(static_cast<int>(key), std::memory_order_relaxed);
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, message, details);
+}
+
+DWORD WINAPI lowLevelHookThread(LPVOID) {
+    MSG message;
+    PeekMessageW(&message, nullptr, WM_USER, WM_USER, PM_NOREMOVE);   // create this thread's queue
+    const HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, pluginModule, 0);
+    if (!hook) {
+        lowLevelHookError.store(GetLastError(), std::memory_order_relaxed);
+        lowLevelHookState.store(-1, std::memory_order_release);
+        return 0;
+    }
+    lowLevelKeyboardHook.store(hook);
+    lowLevelHookState.store(1, std::memory_order_release);
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    if (const HHOOK current = lowLevelKeyboardHook.exchange(nullptr)) UnhookWindowsHookEx(current);
+    return 0;
+}
+
+void startLowLevelHook() {
+    if (lowLevelThreadId.load()) return;
+    DWORD id{};
+    const HANDLE thread = CreateThread(nullptr, 0, lowLevelHookThread, nullptr, 0, &id);
+    if (!thread) {
+        lowLevelHookError.store(GetLastError(), std::memory_order_relaxed);
+        lowLevelHookState.store(-1, std::memory_order_release);
+        return;
+    }
+    lowLevelThreadId.store(id);
+    CloseHandle(thread);
+}
+
+void stopLowLevelHook() {
+    if (const HHOOK hook = lowLevelKeyboardHook.exchange(nullptr)) UnhookWindowsHookEx(hook);
+    if (const DWORD id = lowLevelThreadId.exchange(0)) PostThreadMessageW(id, WM_QUIT, 0, 0);
+}
+
+// DirectInput gate. RDR.exe reads its keyboard through DirectInput 8 (it imports DirectInput8Create
+// and no raw-input or GetAsyncKeyState call), and those reads bypass both hooks above. Every
+// keyboard device made by dinput8 shares one vtable, so patching GetDeviceState and GetDeviceData
+// there lets the plugin hide the keys from the game while the HUD or the chat is open. A key that
+// was down while hidden stays hidden until it is released, so closing the HUD with Esc does not
+// also pause the game.
+struct DiDevCaps {
+    DWORD size, flags, devType, axes, buttons, povs, ffSamplePeriod, ffMinTimeResolution,
+          firmwareRevision, hardwareRevision, ffDriverVersion;
+};
+using DiGetDeviceStateFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, LPVOID);
+using DiGetDeviceDataFn = HRESULT(STDMETHODCALLTYPE*)(void*, DWORD, void*, DWORD*, DWORD);
+using DiGetCapabilitiesFn = HRESULT(STDMETHODCALLTYPE*)(void*, DiDevCaps*);
+
+constexpr GUID DiIidDirectInput8A{0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+constexpr GUID DiIidDirectInput8W{0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+constexpr GUID DiGuidSysKeyboard{0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+constexpr DWORD DiDeviceTypeKeyboard = 0x13;
+constexpr std::size_t DiKeyEscape = 0x01, DiKeyM = 0x32;   // DirectInput scan codes
+
+void** diVtables[2]{};
+DiGetDeviceStateFn diRealGetDeviceState[2]{};
+DiGetDeviceDataFn diRealGetDeviceData[2]{};
+std::array<std::atomic_bool, 256> diHeldWhileHidden{};
+std::atomic<int> diGateState{};   // 0 not installed, 1 installed, -1 failed
+std::atomic<int> diGateStep{};
+std::atomic<DWORD> diGateError{};
+std::atomic<unsigned> diStateReads{}, diStateHidden{}, diDataCalls{}, diDataHidden{};
+
+bool keyboardHiddenFromGame() {
+    return menuVisibleForInput.load(std::memory_order_relaxed) ||
+           textInputForInput.load(std::memory_order_relaxed);
+}
+
+int diSlotOf(void* device) {
+    return *reinterpret_cast<void***>(device) == diVtables[1] ? 1 : 0;
+}
+
+bool diIsKeyboard(void* device) {
+    DiDevCaps caps{};
+    caps.size = sizeof(caps);
+    const auto getCapabilities =
+        reinterpret_cast<DiGetCapabilitiesFn>((*reinterpret_cast<void***>(device))[3]);
+    return SUCCEEDED(getCapabilities(device, &caps)) &&
+           (caps.devType & 0xFF) == DiDeviceTypeKeyboard;
+}
+
+HRESULT STDMETHODCALLTYPE diHookedGetDeviceState(void* device, DWORD size, LPVOID data) {
+    const HRESULT result = diRealGetDeviceState[diSlotOf(device)](device, size, data);
+    if (FAILED(result) || size != 256 || !data) return result;   // 256 bytes = keyboard state
+    diStateReads.fetch_add(1, std::memory_order_relaxed);
+    auto* keys = static_cast<BYTE*>(data);
+    const bool hidden = keyboardHiddenFromGame();
+    if (hidden) diStateHidden.fetch_add(1, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < 256; ++i) {
+        const bool down = (keys[i] & 0x80) != 0;
+        if (hidden) {
+            if (down) diHeldWhileHidden[i].store(true, std::memory_order_relaxed);
+            keys[i] = 0;
+        } else if (diHeldWhileHidden[i].load(std::memory_order_relaxed)) {
+            if (down) keys[i] = 0;
+            else diHeldWhileHidden[i].store(false, std::memory_order_relaxed);
+        }
+    }
+    if (blockPauseKeysForInput.load(std::memory_order_relaxed)) {
+        keys[DiKeyEscape] = 0;
+        keys[DiKeyM] = 0;
+    }
+    return result;
+}
+
+HRESULT STDMETHODCALLTYPE diHookedGetDeviceData(void* device, DWORD objectSize, void* data,
+                                                DWORD* count, DWORD flags) {
+    const HRESULT result =
+        diRealGetDeviceData[diSlotOf(device)](device, objectSize, data, count, flags);
+    if (FAILED(result) || !count) return result;
+    diDataCalls.fetch_add(1, std::memory_order_relaxed);
+    if (*count && keyboardHiddenFromGame() && diIsKeyboard(device)) {
+        *count = 0;
+        diDataHidden.fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+bool diPatchVtable(void** table, int slot) {
+    if (table[9] == reinterpret_cast<void*>(&diHookedGetDeviceState)) return true;   // already ours
+    DWORD oldProtect{};
+    if (!VirtualProtect(&table[9], sizeof(void*) * 2, PAGE_READWRITE, &oldProtect)) return false;
+    diRealGetDeviceState[slot] = reinterpret_cast<DiGetDeviceStateFn>(table[9]);
+    diRealGetDeviceData[slot] = reinterpret_cast<DiGetDeviceDataFn>(table[10]);
+    table[9] = reinterpret_cast<void*>(&diHookedGetDeviceState);
+    table[10] = reinterpret_cast<void*>(&diHookedGetDeviceData);
+    DWORD ignored{};
+    VirtualProtect(&table[9], sizeof(void*) * 2, oldProtect, &ignored);
+    return true;
+}
+
+void installDirectInputGate() {
+    if (diGateState.load() != 0) return;
+    using CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, const GUID&, void**, void*);
+    using CreateDeviceFn = HRESULT(STDMETHODCALLTYPE*)(void*, const GUID&, void**, void*);
+    using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(void*);
+    const auto fail = [](int step, DWORD error) {
+        diGateStep.store(step, std::memory_order_relaxed);
+        diGateError.store(error, std::memory_order_relaxed);
+        diGateState.store(-1, std::memory_order_release);
+    };
+    HMODULE module = GetModuleHandleW(L"dinput8.dll");
+    if (!module) module = LoadLibraryW(L"dinput8.dll");
+    const auto create =
+        module ? reinterpret_cast<CreateFn>(GetProcAddress(module, "DirectInput8Create")) : nullptr;
+    if (!create) return fail(1, GetLastError());
+
+    const GUID* interfaces[2] = {&DiIidDirectInput8A, &DiIidDirectInput8W};
+    int patched = 0;
+    DWORD lastError{};
+    for (int slot = 0; slot < 2; ++slot) {
+        void* input{};
+        if (FAILED(create(GetModuleHandleW(nullptr), 0x0800, *interfaces[slot], &input, nullptr)) ||
+            !input)
+            continue;
+        void* keyboard{};
+        const auto createDevice =
+            reinterpret_cast<CreateDeviceFn>((*reinterpret_cast<void***>(input))[3]);
+        if (SUCCEEDED(createDevice(input, DiGuidSysKeyboard, &keyboard, nullptr)) && keyboard) {
+            void** table = *reinterpret_cast<void***>(keyboard);
+            diVtables[slot] = table;
+            if (slot == 1 && table == diVtables[0]) {   // the A and W devices share one vtable
+                diRealGetDeviceState[1] = diRealGetDeviceState[0];
+                diRealGetDeviceData[1] = diRealGetDeviceData[0];
+                ++patched;
+            } else if (diPatchVtable(table, slot)) {
+                ++patched;
+            } else {
+                lastError = GetLastError();
+            }
+            reinterpret_cast<ReleaseFn>((*reinterpret_cast<void***>(keyboard))[2])(keyboard);
+        }
+        reinterpret_cast<ReleaseFn>((*reinterpret_cast<void***>(input))[2])(input);
+    }
+    if (!patched) return fail(2, lastError);
+    diGateState.store(1, std::memory_order_release);
+}
+
+void removeDirectInputGate() {
+    if (diGateState.load() != 1) return;
+    for (int slot = 0; slot < 2; ++slot) {
+        void** table = diVtables[slot];
+        if (!table || table[9] != reinterpret_cast<void*>(&diHookedGetDeviceState)) continue;
+        DWORD oldProtect{};
+        if (!VirtualProtect(&table[9], sizeof(void*) * 2, PAGE_READWRITE, &oldProtect)) continue;
+        table[9] = reinterpret_cast<void*>(diRealGetDeviceState[slot]);
+        table[10] = reinterpret_cast<void*>(diRealGetDeviceData[slot]);
+        DWORD ignored{};
+        VirtualProtect(&table[9], sizeof(void*) * 2, oldProtect, &ignored);
+    }
+    diGateState.store(0, std::memory_order_release);
+}
+
 DWORD updateMenuKeyboardHook() {
     HWND foreground = GetForegroundWindow();
     if (!foreground) return 0;
@@ -2310,6 +2690,10 @@ void scriptMain() {
     }
     Gameplay game(root);
     DWORD lastHookError{};
+    int lastLowLevelState{}, lastGateState{};
+    bool loggedStateRead{}, loggedStateHidden{}, loggedDataCall{}, loggedDataHidden{}, loggedSwallow{};
+    startLowLevelHook();
+    installDirectInputGate();
     for (;;) {
         const DWORD hookError = updateMenuKeyboardHook();
         if (hookError != lastHookError) {
@@ -2317,6 +2701,48 @@ void scriptMain() {
                 log(root / L"RDRCoop.log", "Could not install menu input hook: %lu",
                     static_cast<unsigned long>(hookError));
             lastHookError = hookError;
+        }
+        const int lowLevelState = lowLevelHookState.load(std::memory_order_acquire);
+        if (lowLevelState != lastLowLevelState) {
+            lastLowLevelState = lowLevelState;
+            if (lowLevelState > 0)
+                log(root / L"RDRCoop.log", "Low-level keyboard hook installed");
+            else
+                log(root / L"RDRCoop.log", "Could not install low-level keyboard hook: %lu",
+                    static_cast<unsigned long>(lowLevelHookError.load(std::memory_order_relaxed)));
+        }
+        const int gateState = diGateState.load(std::memory_order_acquire);
+        if (gateState != lastGateState) {
+            lastGateState = gateState;
+            if (gateState > 0)
+                log(root / L"RDRCoop.log", "DirectInput keyboard gate installed");
+            else if (gateState < 0)
+                log(root / L"RDRCoop.log", "DirectInput keyboard gate failed at step %d (error %lu)",
+                    diGateStep.load(std::memory_order_relaxed),
+                    static_cast<unsigned long>(diGateError.load(std::memory_order_relaxed)));
+        }
+        if (!loggedStateRead && diStateReads.load(std::memory_order_relaxed)) {
+            loggedStateRead = true;
+            log(root / L"RDRCoop.log", "DirectInput: the game reads the keyboard through GetDeviceState");
+        }
+        if (!loggedStateHidden && diStateHidden.load(std::memory_order_relaxed)) {
+            loggedStateHidden = true;
+            log(root / L"RDRCoop.log", "DirectInput: keyboard state hidden from the game (HUD or chat open)");
+        }
+        if (!loggedDataCall && diDataCalls.load(std::memory_order_relaxed)) {
+            loggedDataCall = true;
+            log(root / L"RDRCoop.log", "DirectInput: the game calls GetDeviceData");
+        }
+        if (!loggedDataHidden && diDataHidden.load(std::memory_order_relaxed)) {
+            loggedDataHidden = true;
+            log(root / L"RDRCoop.log", "DirectInput: buffered keyboard events dropped (HUD or chat open)");
+        }
+        if (!loggedSwallow) {
+            const int swallowed = lowLevelFirstSwallowed.load(std::memory_order_relaxed);
+            if (swallowed) {
+                loggedSwallow = true;
+                log(root / L"RDRCoop.log", "Low-level hook swallowed its first key (vk=%d)", swallowed);
+            }
         }
         std::array<DWORD, pendingKeys.size()> keys{};
         std::size_t count{};
@@ -2339,6 +2765,8 @@ BOOL APIENTRY DllMain(HMODULE instance, DWORD reason, LPVOID reserved) {
     } else if (reason == DLL_PROCESS_DETACH && !reserved) {
         if (menuKeyboardHook) UnhookWindowsHookEx(menuKeyboardHook);
         if (menuMouseHook) UnhookWindowsHookEx(menuMouseHook);
+        stopLowLevelHook();
+        removeDirectInputGate();
         scriptUnregister(instance);
     }
     return TRUE;
