@@ -7,10 +7,14 @@
   - Uses absolute paths only and prints every path it uses.
   - Builds the sources in this repository. There is no overlay from outside the repo.
   - Needs: CMake 3.20+ and Visual Studio 2022 with "Desktop development with C++".
+  - Needs the ScriptHookRDR SDK (inc/ and lib/ScriptHookRDR.lib). This repository
+    does not distribute it. Pass -SdkDir, set RDR_SDK, or let the script clone
+    https://github.com/Rage-Modding-Collective/RDR1-Example-Script.
 #>
 [CmdletBinding()]
 param(
-    [string]$GameDir = "$env:USERPROFILE\Downloads\Red Dead Redemption\Red Dead Redemption"
+    [string]$GameDir = "$env:USERPROFILE\Downloads\Red Dead Redemption\Red Dead Redemption",
+    [string]$SdkDir = $env:RDR_SDK
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,6 +30,20 @@ function Run([string]$Exe, [string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) {
         throw "$Exe failed with exit code $LASTEXITCODE"
     }
+}
+
+function Resolve-SdkRoot([string]$Candidate) {
+    if (-not $Candidate) { return $null }
+    if ((Test-Path -LiteralPath (Join-Path $Candidate "inc\main.h")) -and
+        (Test-Path -LiteralPath (Join-Path $Candidate "lib\ScriptHookRDR.lib"))) {
+        return (Resolve-Path -LiteralPath $Candidate).Path
+    }
+    $nested = Join-Path $Candidate "sdk"
+    if ((Test-Path -LiteralPath (Join-Path $nested "inc\main.h")) -and
+        (Test-Path -LiteralPath (Join-Path $nested "lib\ScriptHookRDR.lib"))) {
+        return (Resolve-Path -LiteralPath $nested).Path
+    }
+    return $null
 }
 
 Need cmake "Install CMake 3.20 or newer and choose 'Add CMake to the system PATH'."
@@ -63,15 +81,24 @@ Write-Host "---------------"
 
 Push-Location -LiteralPath $src
 try {
-    $zip = Join-Path $src "third_party\ScriptHookRDR\ScriptHookRDR-SDK.zip"
-    $sdkRoot = Join-Path $src "build\sdk"
-    if (-not (Test-Path -LiteralPath $zip)) { throw "The ScriptHookRDR SDK archive is missing from the repository." }
-    Expand-Archive -LiteralPath $zip -DestinationPath $sdkRoot -Force
-    $sdk = Join-Path $sdkRoot "sdk"
-    if (-not (Test-Path -LiteralPath (Join-Path $sdk "inc\main.h")) -or
-        -not (Test-Path -LiteralPath (Join-Path $sdk "lib\ScriptHookRDR.lib"))) {
-        throw "The SDK archive does not contain sdk\inc\main.h and sdk\lib\ScriptHookRDR.lib."
+    $sdk = Resolve-SdkRoot $SdkDir
+    if (-not $sdk) {
+        $cloneDir = Join-Path $src "build\scripthook-sdk"
+        $sdk = Resolve-SdkRoot $cloneDir
+        if (-not $sdk) {
+            Write-Host "Fetching ScriptHookRDR SDK from Rage-Modding-Collective/RDR1-Example-Script"
+            Need git "Install Git and add it to PATH, or pass -SdkDir to an existing ScriptHookRDR SDK."
+            if (Test-Path -LiteralPath $cloneDir) {
+                Remove-Item -LiteralPath $cloneDir -Recurse -Force
+            }
+            Run git @("clone", "--depth", "1", "https://github.com/Rage-Modding-Collective/RDR1-Example-Script.git", $cloneDir)
+            $sdk = Resolve-SdkRoot $cloneDir
+        }
     }
+    if (-not $sdk) {
+        throw "ScriptHookRDR SDK not found. Pass -SdkDir to the folder that contains inc\main.h and lib\ScriptHookRDR.lib, or download it from https://www.nexusmods.com/reddeadredemption/mods/164 or https://github.com/Rage-Modding-Collective/RDR1-Example-Script. This repository does not distribute the SDK."
+    }
+    Write-Host "SDK folder    : $sdk"
 
     Run cmake @("-S", ".", "-B", "build", "-G", "Visual Studio 17 2022", "-A", "x64", "-DRDR_SDK=$sdk")
     Run cmake @("--build", "build", "--config", "Release", "--target",

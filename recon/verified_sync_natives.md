@@ -27,8 +27,9 @@ type; it must not be replaced with a guessed type.
 
 Sources:
 
-- Bundled SDK: `third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip`, especially
-  `sdk/inc/natives.h`, `sdk/inc/nativeCaller.h`, and `sdk/inc/main.h`.
+- ScriptHookRDR SDK headers, especially
+  `inc/natives.h`, `inc/nativeCaller.h`, and `inc/main.h`. Obtain the SDK
+  separately; this repository does not distribute it.
 - NativeDB data at commit
   [`c8a2721f1ad6e0ec5fc3b355b5dc7b75191e2c67`](https://github.com/TheRouletteBoi/rdr-nativedb-data/blob/c8a2721f1ad6e0ec5fc3b355b5dc7b75191e2c67/natives.json).
 - Decompiled PC scripts at commit
@@ -42,7 +43,7 @@ Sources:
 | `IS_GAME_PAUSED` | `0x57246C02` | `0x1402012E7` | `BOOL()` |
 
 Both hashes were confirmed in the local build's registration initializers;
-`UNPAUSE_GAME()` is also declared in the bundled SDK and NativeDB with no
+`UNPAUSE_GAME()` is also declared in the ScriptHookRDR SDK and NativeDB with no
 arguments. The co-op loop calls it only while networking is enabled and the
 game reports paused, leaving offline pause behavior unchanged.
 
@@ -112,7 +113,7 @@ door handles are portable or that the native enumerates every door.
 RDR.exe native-registration site. The SDK's nearby example fills an actor
 array, checks `IS_ACTOR_VALID`, skips the local player, and then processes the
 remaining handles. Filter those handles by `GET_POSITION` for a radius query.
-This helper supersedes the earlier assumption that the bundled SDK had no
+This helper supersedes the earlier assumption that the ScriptHookRDR SDK had no
 generic actor enumeration API. The optional protocol-v6 NPC sync uses the first
 relay slot as the authority, samples at most 24 valid actors within 55 m every
 400 ms, and sends their enum, variation, health/dead state, position, heading,
@@ -314,7 +315,7 @@ the usage above but do not establish more precise C++ types.
 ## Bounty and wanted-state access
 
 No verified native read/write pair for player bounty or wanted level was found
-in the bundled SDK, NativeDB, local registrations inspected for this audit, or
+in the ScriptHookRDR SDK, NativeDB, local registrations inspected for this audit, or
 the searched PC scripts. In particular, do not treat the HUD-only
 `WANTEDFX_SET_LEVEL` as authoritative game state.
 
