@@ -44,6 +44,10 @@ struct UdpSession::State {
     sockaddr_in peer{}, configured{};
     bool winsock{}, connected{}, timedOut{}, worldAuthority{};
     int error{};
+    Fault fault{Fault::None};
+    u16 remoteVersion{};
+    u32 remoteBuild{};
+    char faultText[FaultTextBytes]{};
     u64 guest{}, host{}, lastPacket{}, nextHello{}, nextHeartbeatAt{}, receiveTime{};
     u64 nextStateAt{};
     u64 nextWorldAt{}, worldAt{};
@@ -165,6 +169,29 @@ struct UdpSession::State {
         ++generation;
     }
 
+    void setFault(Fault next, u16 remoteVer = 0, u32 remoteBld = 0, int socketError = 0) {
+        if (fault == next && remoteVersion == remoteVer && remoteBuild == remoteBld &&
+            (next != Fault::Socket || error == socketError))
+            return;
+        fault = next;
+        remoteVersion = remoteVer;
+        remoteBuild = remoteBld;
+        formatFault(faultText, sizeof(faultText), next, remoteVer, remoteBld, socketError);
+    }
+
+    void clearFault() {
+        fault = Fault::None;
+        remoteVersion = 0;
+        remoteBuild = 0;
+        faultText[0] = 0;
+    }
+
+    void noteRejected(std::span<const u8> bytes) {
+        const auto header = inspectHeader(bytes);
+        if (header.fault == HeaderFault::Version) setFault(Fault::Version, header.version);
+        else if (header.fault == HeaderFault::Build) setFault(Fault::Build, 0, header.build);
+    }
+
     void send(const sockaddr_in& address, const MessageData& data) {
         const auto packet = encode(data);
         if (!packet) return;
@@ -206,6 +233,7 @@ struct UdpSession::State {
                 guest = data.guest;
                 lastPacket = now;
             }
+            clearFault();
             send(peer, {Message::Welcome, guest, host, 0, 0, {}, 0, {}});
             return;
         }
@@ -216,13 +244,17 @@ struct UdpSession::State {
             worldAuthority = data.serial == 1;
             lastPacket = now;
             timedOut = false;
+            clearFault();
             if (!connected) send(peer, {Message::Spawn, guest, host, 0, 0, {}, 0, {}});
             connected = true;
             return;
         }
         if (!host || host != data.host) return;
         if (data.kind == Message::Heartbeat) {
-            if (connected) lastPacket = now;
+            if (connected) {
+                lastPacket = now;
+                if (fault == Fault::Lost) clearFault();
+            }
             return;
         }
         if (data.kind == Message::Spawn) {
@@ -230,6 +262,7 @@ struct UdpSession::State {
                 lastPacket = now;
                 connected = true;
                 timedOut = false;
+                clearFault();
             }
             return;
         }
@@ -341,6 +374,7 @@ bool UdpSession::open(Mode mode, const char* ipv4, u16 port) {
     auto& s = *state_;
     s.error = 0;
     s.timedOut = false;
+    s.clearFault();
     if (mode == Mode::Offline || !ipv4 || !port) return false;
     WSADATA data{};
     s.error = WSAStartup(MAKEWORD(2, 2), &data);
@@ -397,6 +431,7 @@ void UdpSession::close() {
     s.winsock = false;
     s.mode = Mode::Offline;
     s.timedOut = false;
+    s.clearFault();
     s.configured = {};
     s.clearPeer(false);
     s.guest = guest;
@@ -405,7 +440,13 @@ void UdpSession::close() {
 void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     auto& s = *state_;
     if (s.mode == Mode::Offline) return;
-    if (s.host && now - s.lastPacket > 5000) s.clearPeer();
+    if (s.host && now - s.lastPacket > 5000) {
+        const bool hadPeer = s.connected;
+        s.clearPeer();
+        if (hadPeer) s.setFault(Fault::Lost);
+    } else if (s.connected && s.lastPacket && now - s.lastPacket > 5000) {
+        s.setFault(Fault::Lost);
+    }
     for (;;) {
         std::array<u8, 512> bytes{};
         sockaddr_in from{};
@@ -416,12 +457,18 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
         if (length == SOCKET_ERROR) {
             const auto code = WSAGetLastError();
             if (code == WSAEMSGSIZE || code == WSAECONNRESET) continue;
-            if (code != WSAEWOULDBLOCK) s.error = code;
+            if (code != WSAEWOULDBLOCK) {
+                s.error = code;
+                s.setFault(Fault::Socket, 0, 0, code);
+            }
             break;
         }
         if (from.sin_family == AF_INET) {
-            if (auto packet = decode({bytes.data(), static_cast<std::size_t>(length)}))
+            const auto view = std::span<const u8>{bytes.data(), static_cast<std::size_t>(length)};
+            if (auto packet = decode(view))
                 s.accept(from, *packet, now);
+            else
+                s.noteRejected(view);
         }
     }
     if (s.mode == Mode::Guest && !s.connected) {
@@ -431,6 +478,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
             // restart, or a late relay used to drop the session for good.
             s.timedOut = true;
             s.joinStarted = now;
+            if (s.fault != Fault::Version && s.fault != Fault::Build) s.setFault(Fault::NoReply);
         }
     }
     if (s.mode == Mode::Guest && (!s.connected || !local) && now >= s.nextHello && s.guest) {
@@ -725,6 +773,8 @@ bool UdpSession::connected() const { return state_->connected; }
 bool UdpSession::worldAuthority() const { return state_->worldAuthority; }
 bool UdpSession::timedOut() const { return state_->timedOut; }
 int UdpSession::error() const { return state_->error; }
+Fault UdpSession::fault() const { return state_->fault; }
+const char* UdpSession::faultText() const { return state_->faultText; }
 u32 UdpSession::generation() const { return state_->generation; }
 u32 UdpSession::receivedSerial() const { return state_->serial; }
 u64 UdpSession::receivedAt() const { return state_->receiveTime; }

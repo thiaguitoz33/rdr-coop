@@ -152,8 +152,12 @@ public:
                 break;
             }
             if (from.sin_family != AF_INET) continue;
-            const auto data = decode({bytes.data(), static_cast<std::size_t>(used)});
-            if (!data) continue;
+            const auto view = std::span<const u8>{bytes.data(), static_cast<std::size_t>(used)};
+            const auto data = decode(view);
+            if (!data) {
+                noteMismatch(view);
+                continue;
+            }
             ++received_;
             inbound_ += used;
             incoming(from, *data, now);
@@ -230,6 +234,23 @@ private:
     void report() {
         std::cout << "peers " << peers() << " | in " << received_ << " pkts / " << inbound_
                   << " B | out " << sent_ << " pkts / " << outbound_ << " B" << std::endl;
+    }
+
+    void noteMismatch(std::span<const u8> bytes) {
+        const auto header = inspectHeader(bytes);
+        if (header.fault != HeaderFault::Version && header.fault != HeaderFault::Build) return;
+        if (header.fault == lastMismatch_ && header.version == lastRemoteVersion_ &&
+            header.build == lastRemoteBuild_)
+            return;
+        lastMismatch_ = header.fault;
+        lastRemoteVersion_ = header.version;
+        lastRemoteBuild_ = header.build;
+        char text[FaultTextBytes]{};
+        if (header.fault == HeaderFault::Version)
+            formatFault(text, sizeof(text), Fault::Version, header.version);
+        else
+            formatFault(text, sizeof(text), Fault::Build, 0, header.build);
+        std::cout << text << std::endl;
     }
 
     void incoming(const sockaddr_in& from, const MessageData& data, u64 now) {
@@ -399,6 +420,9 @@ private:
     u64 nextStats_{}, nextSoloAt_{}, now_{};
     u32 soloTick_{};
     u64 received_{}, inbound_{}, sent_{}, outbound_{};
+    HeaderFault lastMismatch_{HeaderFault::None};
+    u16 lastRemoteVersion_{};
+    u32 lastRemoteBuild_{};
     std::array<Peer, 2> peers_{};
     std::optional<TestPatrol> patrol_;
 };
