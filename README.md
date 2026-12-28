@@ -125,10 +125,8 @@ Controls:
 | key | action |
 |---|---|
 | `F9` | toggle the HUD |
-| `F11` | open the HUD and edit the server IP |
-| `F12` | cycle your character |
 | `Up` / `Down` / `Tab` | move the selection |
-| `Enter` | edit IP / join / use selection |
+| `Enter` | edit IP / join / cycle character / edit name |
 | `Esc` | cancel IP editing or close the HUD |
 
 While the HUD is visible, keyboard and mouse input are reserved and player control is disabled

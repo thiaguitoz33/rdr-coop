@@ -2533,7 +2533,6 @@ private:
             chatDraft_.clear();
             return;
         }
-        if (key == VK_F11) { hud_ = true; nameDraft_.reset(); beginAddressEdit(); return; }
         if (hud_ && addressDraft_) { editAddress(key); return; }
         if (hud_ && nameDraft_) { editName(key); return; }
         if (key == VK_ESCAPE && hud_) {
@@ -2541,7 +2540,6 @@ private:
             feedback_.clear();
             return;
         }
-        if (key == VK_F12) { cycle(local, canPlay, now); return; }
         if (!hud_) return;
         if (key == VK_UP || key == VK_DOWN || key == VK_TAB) {
             row_ = (row_ + (key == VK_UP ? 3 : 1)) % 4;
@@ -2980,7 +2978,7 @@ std::array<DWORD, 32> pendingKeys{};
 std::size_t queuedKeys{};
 bool menuOwnsKey(DWORD key) {
     if (textInputForInput.load(std::memory_order_relaxed)) return true;
-    if (key == VK_F9 || key == VK_F11 || key == VK_F12) return true;
+    if (key == VK_F9) return true;
     const bool menuVisible = menuVisibleForInput.load(std::memory_order_relaxed);
     if (key == VK_OEM_2 && !menuVisible) return true;
     if (key == VK_ESCAPE) return menuVisible;
