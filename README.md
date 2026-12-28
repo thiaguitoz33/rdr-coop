@@ -12,8 +12,8 @@ Protocol v9 has not been tested in game.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP — protocol **v6** (`Hello` / `Welcome` /
-  `Spawn` / `State` / `Event` / `Heartbeat` / `World` / `Door` / `Npc`). Both players must run the same build.
+* UDP session over LAN, Radmin/VPN or direct IP — protocol **v9** (`Hello` / `Welcome` /
+  `Spawn` / `State` / `Event` / `Heartbeat` / `World` / `Door` / `Npc`). Both players must use the same protocol.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
   ped the build can stream is replicated, not just the ten entries in the picker. An outfit
   change is a variation write, not a respawn: the actor, blip and weapon survive it.
@@ -74,9 +74,29 @@ RAGE networking code that still ships inside `RDR.exe` (`snuSocket`, `NetSession
 native hashes) and why it cannot be driven yet: the binary imports no socket
 library at all, so the transport provider is genuinely absent.
 
+## Install
+
+Protocol v9 has not been tested in game. Both players must use the same protocol.
+
+1. Use Red Dead Redemption 1 PC, build `1.0.42.49788435`. Other builds are refused at load.
+2. Install [ScriptHookRDR](https://www.nexusmods.com/reddeadredemption/mods/164): put `dinput8.dll`
+   and `ScriptHookRDR.dll` in the same folder as `RDR.exe`. This repository does not ship those files.
+3. Download `RDRCoop.asi` and `RDRCoopServer.exe` from the
+   [v9 release](https://github.com/thiaguitoz33/rdrcoop/releases/tag/v9).
+4. Copy `RDRCoop.asi` into the folder that contains `RDR.exe`.
+5. On one PC, start the relay:
+
+   ```bash
+   RDRCoopServer --host 0.0.0.0
+   ```
+
+   Allow inbound UDP port `27015` through that PC's firewall.
+6. Both players load a save, press `F9`, enter the relay PC's LAN or Radmin IPv4 address, and Join.
+
 ## Requirements
 
 * Red Dead Redemption 1 PC, build `1.0.42.49788435` (checked at load; other builds are refused)
+* [ScriptHookRDR](https://www.nexusmods.com/reddeadredemption/mods/164) (`dinput8.dll` and `ScriptHookRDR.dll` next to `RDR.exe`)
 * [ScriptHookRDR SDK](https://github.com/youneedsomemilk/RDR1-Example-Script) — included as
   `third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip`; the archive contains its headers and library
 * MSVC 2022 (x64) and CMake 3.20+
@@ -90,7 +110,7 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=build/sdk/sdk
 cmake --build build --config Release
 ```
 
-Output: `build/Release/RDRCoop.asi`. Copy it to `<game>/plugins/`.
+Output: `build/Release/RDRCoop.asi`. Copy it next to `RDR.exe`.
 
 The Windows x64 build, UDP tests and GitHub Release are automated by
 `.github/workflows/build-release.yml`, which runs only when manually dispatched from Actions.
@@ -107,7 +127,7 @@ cmake --build probe/build --config Release
 
 ## Play
 
-1. Put `RDRCoop.asi` in `<game>/plugins/`, start the game, load a save.
+1. Put `RDRCoop.asi` next to `RDR.exe`, start the game, load a save.
 2. Start the relay on one machine, either interactively or headless:
 
    ```bash
@@ -116,9 +136,10 @@ cmake --build probe/build --config Release
    RDRCoopServer --self-test              # relay + solo loopback checks
    ```
 
-3. Both players open the HUD and enter the server PC's LAN/Radmin IPv4 address, then Join.
+3. Both players open the HUD with `F9` and enter the server PC's LAN/Radmin IPv4 address, then Join.
    Allow inbound UDP port `27015` through the server PC's firewall. `0.0.0.0` is a server
    bind address, not the address clients should enter; this setup supports LAN/Radmin VPN peers.
+   Both players must use the same protocol.
 
 Controls:
 
@@ -129,11 +150,13 @@ Controls:
 | `Enter` | edit IP / join / cycle character / edit name |
 | `Esc` | cancel IP editing or close the HUD |
 
+`F11` and `F12` are not used.
+
 While the HUD is visible, keyboard and mouse input are reserved and player control is disabled
 so game binds do not also fire; the previous controllable state is restored when hidden. Press
 `F9` to hide the HUD and restore normal gameplay input.
 
-Logs go to `<game>/RDRCoop.log`.
+Logs go to `RDRCoop.log` next to `RDR.exe`.
 
 Optional runtime settings are read from `<game>/RDRCoop.ini` at plugin startup. Door sync is
 disabled by default; add:
