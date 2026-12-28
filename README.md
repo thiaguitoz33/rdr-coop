@@ -16,7 +16,7 @@ replacement for the original multiplayer code.
 
 ## Status
 
-v9 has not been tested in game.
+Solo tests ran on 28 Dec 2026. Two-player sessions have not been retested on this build.
 
 Working:
 
@@ -84,13 +84,13 @@ library at all, so the transport provider is genuinely absent.
 
 ## Install
 
-v9 has not been tested in game. Both players must use the same protocol.
+Protocol stays v9. Both players must use the same protocol.
 
 1. Use Red Dead Redemption 1 PC, build `1.0.42.49788435`. Other builds are refused at load.
 2. Install [ScriptHookRDR](https://www.nexusmods.com/reddeadredemption/mods/164): put `dinput8.dll`
    and `ScriptHookRDR.dll` in the same folder as `RDR.exe`. This repository does not ship those files.
 3. Download `RDRCoop.asi` and `RDRCoopServer.exe` from the
-   [v9 release](https://github.com/thiaguitoz33/rdrcoop/releases/tag/v9).
+   [v9.1 release](https://github.com/thiaguitoz33/rdr-coop/releases/tag/v9.1).
 4. Copy `RDRCoop.asi` into the folder that contains `RDR.exe`.
 5. On one PC, start the relay:
 
