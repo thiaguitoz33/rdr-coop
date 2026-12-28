@@ -2764,6 +2764,12 @@ private:
             log(log_, lastConnected_ ? "Peer connected" : "Peer disconnected or timed out");
             if (lastConnected_) {
                 resumeOnline() = true;
+                // Late join: dump current health and host world immediately,
+                // then keep the periodic deltas.
+                localHealthKnown_ = false;
+                nextHealthAt_ = 0;
+                nextWorldSend_ = 0;
+                nextWorldApply_ = 0;
                 if (!statsLogged_) {
                     statsLogged_ = true;
                     const auto money = readStoryStat(StatMoney);
@@ -2794,12 +2800,13 @@ private:
 
     void render(Actor local, u64 now) {
         const auto& state = network_.remote();
-        if (!state || !serial_ || now - network_.receivedAt() > 900) {
+        // Keep the puppet while the UDP session is alive. Heartbeats hold
+        // connected() for 5 s; hiding at 900 ms destroyed and respawned John.
+        if (!network_.connected() || !state || !serial_) {
             if (replica_.dead()) return;
             if (replica_.actor()) {
-                log(log_, "Net t=%llu: replica hidden, no state packet for %llu ms",
-                    static_cast<unsigned long long>(now),
-                    static_cast<unsigned long long>(now - network_.receivedAt()));
+                log(log_, "Net t=%llu: replica hidden, session down or no state",
+                    static_cast<unsigned long long>(now));
                 replica_.reset();
             }
             return;
@@ -2851,7 +2858,7 @@ private:
     }
 
     void overlay(Actor local, u64 now) {
-        const bool hasPeer = network_.remote() && now - network_.receivedAt() < 900;
+        const bool hasPeer = network_.connected() && network_.remote() && serial_;
         const bool online = network_.mode() != Mode::Offline;
         const char* status = hasPeer ? "CONNECTED" : network_.connected() ? "WAITING FOR PLAYER DATA" :
             online ? "CONNECTING" : network_.timedOut() ? "NO SERVER REPLY" : "OFFLINE";
