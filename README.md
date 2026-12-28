@@ -90,7 +90,7 @@ Protocol stays v9. Both players must use the same protocol.
 2. Install [ScriptHookRDR](https://www.nexusmods.com/reddeadredemption/mods/164): put `dinput8.dll`
    and `ScriptHookRDR.dll` in the same folder as `RDR.exe`. This repository does not ship those files.
 3. Download `RDRCoop.asi` and `RDRCoopServer.exe` from the
-   [v9.1 release](https://github.com/thiaguitoz33/rdr-coop/releases/tag/v9.1).
+   [v9.01 release](https://github.com/thiaguitoz33/rdr-coop/releases/tag/v9.01).
 4. Copy `RDRCoop.asi` into the folder that contains `RDR.exe`.
 5. On one PC, start the relay:
 
