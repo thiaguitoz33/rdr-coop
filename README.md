@@ -112,6 +112,9 @@ cmake --build build --config Release
 
 Output: `build/Release/RDRCoop.asi`. Copy it next to `RDR.exe`.
 
+`tools/windows/build-rdrcoop.ps1` runs the same Windows build, the existing tests,
+and installs `RDRCoop.asi` next to `RDR.exe`.
+
 The Windows x64 build, UDP tests and GitHub Release are automated by
 `.github/workflows/build-release.yml`, which runs only when manually dispatched from Actions.
 Dispatching on a version tag publishes that tag; dispatching on a branch publishes a
@@ -158,7 +161,8 @@ so game binds do not also fire; the previous controllable state is restored when
 
 Logs go to `RDRCoop.log` next to `RDR.exe`.
 
-Optional runtime settings are read from `<game>/RDRCoop.ini` at plugin startup. Door sync is
+Optional runtime settings are read from `<game>/RDRCoop.ini` at plugin startup. Copy
+[`RDRCoop.ini.example`](RDRCoop.ini.example) to `<game>/RDRCoop.ini` and edit it. Door sync is
 disabled by default; add:
 
 ```ini
@@ -174,7 +178,9 @@ Props=1
 src/     the .asi (rdr_coop.cpp) plus the UDP/wire/motion/session headers
 probe/   RDRNetProbe.asi - MinHook probe for the remnant RAGE netcode (read-only)
 tools/   PE/RTTI/xref reconnaissance and disassembly helpers (Python + capstone)
+tools/windows/build-rdrcoop.ps1   Windows build, test, and install script
 recon/   generated maps: RVA tables, vtable slots, native hashes, caller graphs
+RDRCoop.ini.example   sample runtime settings; copy to RDRCoop.ini next to RDR.exe
 ```
 
 ## Tooling

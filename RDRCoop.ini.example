@@ -1,0 +1,13 @@
+[Player]
+Name=YourName
+[Network]
+Server=127.0.0.1
+[Pause]
+; 0 = normal game pause
+; 1 = try to hide Esc/M from the game while online (does not block 100%)
+; 2 (default) = the menu opens, the world keeps running, and camera/movement stay locked
+Mode=2
+[Sync]
+Doors=0
+Npcs=0
+Props=0
