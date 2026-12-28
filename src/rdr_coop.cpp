@@ -2021,7 +2021,7 @@ public:
         Vector3 pos{};
     };
 
-    static constexpr std::size_t MaxNames = 96, MaxLines = 1500;
+    static constexpr std::size_t MaxNames = 192, MaxLines = 1500;
     static constexpr u64 PollMs = 250;
     static constexpr float JumpMeters = 40.0f;
 
@@ -2034,7 +2034,17 @@ public:
             "campfire05_gringo", "traincarbox01_gringo",
             "armadillo", "armadillo_escort", "ridgewood", "ridgewood_farm", "blackwater",
             "beecher", "macfarlane", "macfarlanes", "gaptooth", "tumbleweed_bounty",
-            "fortmercer", "escalera", "chuparall", "tesoro", "nosalida_escort"};
+            "fortmercer", "escalera", "chuparall", "tesoro", "nosalida_escort",
+            // PC story scripts. The Bonnie race "Obstacles in Our Path" is ranch03.
+            "intro01", "ranch01", "ranch02", "ranch03", "ranch04", "ranch06", "ranch07",
+            "ranch08", "marshal01", "marshal02", "marshal03", "gun01", "gun02", "gun03",
+            "gun05", "home01", "home03", "home02_ranch01", "home02_ranch03", "home02_son01",
+            "home02_son02", "home02_son03", "home02_wife02", "home02_wife03", "mexarmy01",
+            "mexarmy02", "mexarmy03", "mexarmy04", "mexarmy05", "mexgirl01", "mexgirl03",
+            "rebel02", "rebel03", "rebel04", "rebel05", "rebel06", "outlaw01", "outlaw02",
+            "outlaw03", "merchant01", "merchant02", "merchant03", "merchant04", "merchant05",
+            "fbi01", "fbi02", "fbi04", "fbi05", "fort01", "fort02", "grave01", "grave02",
+            "grave03", "native03", "remember04", "rcm_bonnie3"};
         names_.clear();
         running_.clear();
         for (const char* name : defaults) add(name);
@@ -2053,7 +2063,23 @@ public:
 
     std::size_t count() const { return names_.size(); }
 
+    static bool missionScript(std::string_view name) {
+        return name.starts_with("ranch") || name.starts_with("marshal") ||
+               name.starts_with("gun0") || name.starts_with("home") ||
+               name.starts_with("mexarmy") || name.starts_with("mexgirl") ||
+               name.starts_with("rebel") || name.starts_with("outlaw") ||
+               name.starts_with("merchant") || name.starts_with("fbi") ||
+               name.starts_with("fort0") || name.starts_with("grave0") ||
+               name.starts_with("rcm_") || name == "intro01" || name == "native03" ||
+               name == "remember04" || name == "twinrocks" || name == "twinrocks_escort" ||
+               name == "cochinay_z" || name == "nosalida" || name == "pr_end";
+    }
+
     const char* activeCampaign() const {
+        for (std::size_t i = 0; i < names_.size(); ++i) {
+            if (running_[i] > 0 && missionScript(names_[i]))
+                return names_[i].c_str();
+        }
         for (std::size_t i = 0; i < names_.size(); ++i) {
             if (running_[i] > 0 && names_[i] != "pause" && names_[i] != "pressstart" &&
                 names_[i] != "pr_end")
@@ -2099,7 +2125,11 @@ public:
                 if (now == running_[i]) continue;
                 if (logLines) {
                     if (running_[i] < 0) {
-                        if (now) out(emit, s, "script \"%s\" already running", names_[i].c_str());
+                        if (now) {
+                            out(emit, s, "script \"%s\" already running", names_[i].c_str());
+                            if (missionScript(names_[i]))
+                                out(emit, s, "campaign candidate \"%s\"", names_[i].c_str());
+                        }
                     } else {
                         out(emit, s, "script \"%s\" %s", names_[i].c_str(), now ? "STARTED" : "ended");
                         if (now && names_[i] != "pause" && names_[i] != "pressstart")
@@ -2218,6 +2248,11 @@ public:
                 log(log_, "Pause mode 2: UnpauseGame called, still paused afterwards: %d", paused ? 1 : 0);
             }
         }
+        // Mode 2 clears IS_PAUSED so the world keeps running. The pause script
+        // stays up, and SET_PLAYER_CONTROL is what stops WASD and the camera.
+        const bool pauseMenu = pausedRaw ||
+            native<BOOL>(N::NamedScriptRunning, "pause") != FALSE;
+        updatePlayerControlLock(local != 0, pauseMenu, cutscene);
         if (pausedRaw != lastPausedRaw_) {
             lastPausedRaw_ = pausedRaw;
             if (pauseTransitionLogs_ < 20) {
@@ -2270,9 +2305,9 @@ public:
             nextReconnectLog_ = now + 4000;
             log(log_, "Reconnect: still waiting for %s:%hu", server_.c_str(), Port);
         }
-        if (canPlay && network_.connected() && (GetAsyncKeyState('H') & 1) && !uiCapturesInput()) {
+        if (canPlay && (GetAsyncKeyState('H') & 1) && !uiCapturesInput()) {
             whistleUntil_ = now + 20000;
-            network_.queueEvent(EventKind::Whistled, 0, 0);
+            if (network_.connected()) network_.queueEvent(EventKind::Whistled, 0, 0);
             log(log_, "Whistle: calling horse");
         }
         if (local) {
@@ -2305,7 +2340,7 @@ public:
             }
         }
         for (auto key : keys) handleKey(key, local, canPlay, now);
-        updatePlayerControlLock(local != 0, pausedRaw, cutscene);
+        updatePlayerControlLock(local != 0, pauseMenu, cutscene);
         if (canPlay) applySelection(local, now);
 
         syncHealth(local, now);
