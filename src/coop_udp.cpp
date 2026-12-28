@@ -63,6 +63,9 @@ struct UdpSession::State {
     u8 outgoingCount{};
     u32 outTick{};
     bool hasOutTick{};
+    // Last captured local pose. A save/load drops the actor; keep sending this
+    // so the peer does not hit the 5 s timeout.
+    std::optional<Sample> lastLocal;
 
     // Incoming batch and the newest sample.
     std::array<Sample, SnapshotsPerPacket> batch{};
@@ -134,6 +137,7 @@ struct UdpSession::State {
         outgoingCount = batchCount = 0;
         outgoing = {};
         batch = {};
+        lastLocal.reset();
         remote.reset();
         received.clear();
         latest = 0;
@@ -485,17 +489,22 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
         s.nextHello = now + 250;
         s.send(s.peer, {Message::Hello, s.guest, 0, 0, 0, {}, 0, {}});
     }
+    if (local) s.lastLocal = local;
+    // Save/load (and any other gap with no local actor) still has to publish
+    // State. Heartbeats stay on the relay; the other client only sees State,
+    // and drops the peer after 5 s without it.
+    const std::optional<Sample> pose = local ? local : (s.connected ? s.lastLocal : std::nullopt);
     if (s.connected) {
         if (now >= s.nextHeartbeatAt) {
             s.send(s.peer, {Message::Heartbeat, s.guest, s.host, 0, 0, {}, 0, {}});
             s.nextHeartbeatAt = now + HeartbeatIntervalMs;
         }
-        if (local && now >= s.nextStateAt) {
+        if (pose && now >= s.nextStateAt) {
             if (!s.stateEpoch) s.stateEpoch = now;
             const u64 elapsedTicks = (now - *s.stateEpoch) / StateSendIntervalMs;
             const u32 tick = static_cast<u32>(elapsedTicks);
             if (!s.hasOutTick || newer(tick, s.outTick)) {
-                Sample stamped = *local;
+                Sample stamped = *pose;
                 stamped.tick = tick;
                 s.outTick = tick;
                 s.hasOutTick = true;
@@ -520,7 +529,7 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
                     ? now + StateSendIntervalMs
                     : *s.stateEpoch + (elapsedTicks + 1) * StateSendIntervalMs;
             }
-        } else if (!local && s.mode == Mode::Host && now >= s.nextHello) {
+        } else if (!pose && s.mode == Mode::Host && now >= s.nextHello) {
             s.nextHello = now + 250;
             s.send(s.peer, {Message::Spawn, s.guest, s.host, 0, 0, {}, 0, {}});
         }
