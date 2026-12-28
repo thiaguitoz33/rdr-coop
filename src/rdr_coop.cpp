@@ -448,11 +448,14 @@ public:
                 lastRemoteHealth_ = *health;
             }
         }
-        const bool horsePresent = mountPose && mountPose->model >= 0 &&
-            ((pose.attachmentRevision != 0) || (state.activity & HorsePresent));
+        const bool horseExpected = (pose.attachmentRevision != 0) || (state.activity & HorsePresent);
+        const bool horsePresent = mountPose && mountPose->model >= 0 && horseExpected;
         if (horsePresent) {
-            if (!updateMount(now, *mountPose, relayedMount, attachmentChanged, local, path)) return;
-            if (pose.attachmentRevision) {
+            // A missing horse must not freeze the rider. Keep driving the
+            // player pose while the mount streams, retries, or fails to spawn.
+            const bool mountReady = updateMount(now, *mountPose, relayedMount, attachmentChanged,
+                                                local, path);
+            if (mountReady && pose.attachmentRevision) {
                 if (!attached_) {
                     native<void>(N::ActorMountActor, actor_, mountActor_);
                     attached_ = true;
@@ -469,12 +472,15 @@ public:
                 firePendingShot(path);
                 return;
             }
-            if (attached_ && valid(actor_)) {
+            if (attached_ && valid(actor_) && !pose.attachmentRevision) {
                 native<void>(N::ActorDismountNow, actor_);
                 attached_ = false;
             }
-        } else if (attached_ || mountActor_) {
+        } else if (!horseExpected && (attached_ || mountActor_)) {
             clearMount();
+        } else if (horseExpected && attached_ && valid(actor_) && !pose.attachmentRevision) {
+            native<void>(N::ActorDismountNow, actor_);
+            attached_ = false;
         }
         const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
         const bool frozen = (pose.flags & Frozen) != 0;
@@ -1758,30 +1764,37 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
          distanceSquared(position(actor), position(mount)) <= 70.f * 70.f));
     if (called) {
         const auto mountModel = static_cast<i16>(native<int>(N::ActorEnum, mount));
-        if (!knownModel(mountModel)) return {};
-        if (!attachment.mounted || attachment.mount != mount || attachment.model != mountModel) {
-            if (++attachment.revision == 0) ++attachment.revision;
-        }
-        attachment.mounted = riding;
-        attachment.mount = mount;
-        attachment.model = mountModel;
-        const auto mountPose = capturePose(mount, entity);
-        if (!mountPose) {
+        // An unreadable horse enum must not drop the rider's own snapshot.
+        if (!knownModel(mountModel)) {
             attachment.mounted = false;
             attachment.mount = 0;
             attachment.model = NoMount;
+            attachment.called = false;
         } else {
-            sample.mountModel = mountModel;
-            sample.mountId = static_cast<Entity>(mount);
-            sample.mountPose = *mountPose;
-            if (riding) {
-                sample.activity |= Mounted;
-                sample.pose.attachmentRevision = attachment.revision;
-                sample.mountPose.attachmentRevision = attachment.revision;
+            if (!attachment.mounted || attachment.mount != mount || attachment.model != mountModel) {
+                if (++attachment.revision == 0) ++attachment.revision;
+            }
+            attachment.mounted = riding;
+            attachment.mount = mount;
+            attachment.model = mountModel;
+            const auto mountPose = capturePose(mount, entity);
+            if (!mountPose) {
+                attachment.mounted = false;
+                attachment.mount = 0;
+                attachment.model = NoMount;
             } else {
-                sample.activity |= HorsePresent;
-                sample.pose.attachmentRevision = 0;
-                sample.mountPose.attachmentRevision = 0;
+                sample.mountModel = mountModel;
+                sample.mountId = static_cast<Entity>(mount);
+                sample.mountPose = *mountPose;
+                if (riding) {
+                    sample.activity |= Mounted;
+                    sample.pose.attachmentRevision = attachment.revision;
+                    sample.mountPose.attachmentRevision = attachment.revision;
+                } else {
+                    sample.activity |= HorsePresent;
+                    sample.pose.attachmentRevision = 0;
+                    sample.mountPose.attachmentRevision = 0;
+                }
             }
         }
     } else {
@@ -2831,7 +2844,8 @@ private:
                 fallback.position[0] += 1.6f;
                 mountPose = fallback;
             }
-            if (!mountPose) return;
+            // Horse interpolation can lag the player buffer after a whistle,
+            // follow, or mount. Keep updating the partner even without a horse pose.
         }
         const std::string remoteTag = (state->pose.flags & TestPartner)
             ? std::string("Test partner") : network_.remoteName();
