@@ -76,6 +76,7 @@ constexpr UINT64 AddBlip = 0xEFB9362F, BlipValid = 0xDCC10BA9, RemoveBlip = 0xD8
 constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
 constexpr UINT64 CutscenePlaying = 0xA61FA36B;
+constexpr UINT64 HudIsFaded = 0x4EFFFC06, NamedScriptRunning = 0x4417C9F2;
 constexpr UINT64 IsPlayerControllable = 0x9613C2D0, SetPlayerControl = 0xD17AFCD8;
 constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F;
 constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
@@ -120,7 +121,6 @@ std::atomic_bool addressEditingForInput{};
 std::atomic_bool textInputForInput{};
 std::atomic_bool multiplayerForInput{};
 std::atomic_bool blockPauseKeysForInput{};   // hide Esc and M from the game (pause menu and map)
-std::atomic_bool pauseMenuInputLockForInput{};   // pause menu open: freeze the camera and player movement
 std::array<std::atomic_bool, 256> consumedMenuKeys{};
 HHOOK menuKeyboardHook{};
 HHOOK menuMouseHook{};
@@ -1634,36 +1634,133 @@ void nameTag(Actor actor, const char* text, const std::filesystem::path& logPath
     else if (!std::isfinite(x) || !std::isfinite(y)) reason = 2;
     else if (x < 0.f || x > 1.f || y < 0.025f || y > 1.f) reason = 3;
 
-    // Short diagnostic log (one sample per second, capped) so the position of the
-    // replica relative to the player and the camera can be checked afterwards.
-    static ULONGLONG lastLog = 0;
-    static int logged = 0;
-    const auto nowMs = GetTickCount64();
-    if (logged < 300 && nowMs - lastLog >= 1000) {
-        lastLog = nowMs;
-        ++logged;
-        const auto cameraUp = readVector(N::CameraUp, cam);
-        const auto fov = native<float>(N::CameraFov, cam);
-        const auto aspect = native<float>(N::CameraAspect, cam);
-        const auto player = (local && valid(local)) ? position(local) : Vector3{NAN, NAN, NAN};
-        float px = NAN, py = NAN;
-        const auto up = finite(cameraUp) ? cameraUp : Vector3{0.f, 1.f, 0.f};
-        const auto verticalFov = (std::isfinite(fov) && fov > 5.f && fov < 170.f) ? fov : 55.5f;
-        const auto ratio = (std::isfinite(aspect) && aspect > 0.5f && aspect < 4.f) ? aspect : 16.f / 9.f;
-        tdPinhole(head, origin, forward, up, verticalFov, ratio, true, px, py);
-        log(logPath, "tagdbg #%d reason=%d dist=%.1f toPlayer=%.1f fov=%.3f aspect=%.4f base=(%.2f,%.2f,%.2f) player=(%.2f,%.2f,%.2f) cam=(%.2f,%.2f,%.2f)",
-            logged, reason, std::sqrt(distanceSquared(origin, head)), std::sqrt(distanceSquared(base, player)),
-            fov, aspect, base.x, base.y, base.z, player.x, player.y, player.z, origin.x, origin.y, origin.z);
-        log(logPath, "tagdbg fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f) dot=%.2f screen=(%.4f,%.4f) pinhole=(%.4f,%.4f)",
-            forward.x, forward.y, forward.z, cameraUp.x, cameraUp.y, cameraUp.z, dot, x, y, px, py);
-    }
-
     if (reason != 0) return;
     x = std::clamp(x, 0.041f, 0.959f);
     y = std::min(y, 0.979f);
     drawRect(x, y, 0.078f, 0.035f, 18, 19, 21, 184, 0.12f);
     drawText(x, y - 0.013f, text, 255, 246, 224, 255, Droid, NameTagSize, Center);
 }
+
+// Campaign groundwork, log only: records when the game's mission machinery changes state, so the
+// "mission started / passed / failed" signals can be read from RDRCoop.log. Script names are
+// polled with _IS_ANY_NAMED_SCRIPT_RUNNING. The built-in list comes from the PC scripts named in
+// recon/verified_sync_natives.md; [Probe] Scripts=a,b,c in RDRCoop.ini adds more. Nothing here
+// changes anything in the game.
+class MissionProbe {
+public:
+    struct Sample {
+        u64 now{};
+        Actor local{};
+        bool dead{}, cutscene{}, controllable{}, faded{}, paused{}, ui{};
+        Vector3 pos{};
+    };
+
+    static constexpr std::size_t MaxNames = 96, MaxLines = 1500;
+    static constexpr u64 PollMs = 250;
+    static constexpr float JumpMeters = 40.0f;
+
+    void configure(const char* extra) {
+        static constexpr const char* defaults[] = {
+            "pause", "pressstart", "pr_end", "twinrocks", "twinrocks_escort", "cochinay_z", "nosalida",
+            "tumbleweed", "agaveviejo", "fivefingerfillet", "fivefingerfillet_esc_teleport", "dueling",
+            "wrestlebull", "passenger_camp", "train_brain", "event_tes_boss", "doorkick", "rcm_bonnie1",
+            "rcm_bonnie2", "rcm_merchant2", "rcm_water3", "rcm_lights4", "campfire04_gringo",
+            "campfire05_gringo", "traincarbox01_gringo"};
+        names_.clear();
+        running_.clear();
+        for (const char* name : defaults) add(name);
+        std::string token;
+        for (const char* p = extra ? extra : "";; ++p) {
+            const char c = *p;
+            if (c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\0') {
+                add(token.c_str());
+                token.clear();
+                if (c == '\0') break;
+            } else {
+                token.push_back(c);
+            }
+        }
+    }
+
+    std::size_t count() const { return names_.size(); }
+
+    template <class Running, class Emit>
+    void update(const Sample& s, Running&& isRunning, Emit&& emit) {
+        if (lines_ >= MaxLines) return;
+        if (!seen_) {
+            seen_ = true;
+            out(emit, s, "start: actor %d dead %d cutscene %d controllable %d faded %d paused %d",
+                s.local, s.dead ? 1 : 0, s.cutscene ? 1 : 0, s.controllable ? 1 : 0,
+                s.faded ? 1 : 0, s.paused ? 1 : 0);
+        } else {
+            if (s.local != prev_.local) out(emit, s, "player actor %d -> %d", prev_.local, s.local);
+            if (s.local && s.local == prev_.local) {
+                const float dx = s.pos.x - prev_.pos.x, dy = s.pos.y - prev_.pos.y,
+                            dz = s.pos.z - prev_.pos.z;
+                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dist > JumpMeters)
+                    out(emit, s, "position jump %.0f m from (%.0f,%.0f,%.0f)", dist, prev_.pos.x,
+                        prev_.pos.y, prev_.pos.z);
+            }
+            if (s.dead != prev_.dead) out(emit, s, "player %s", s.dead ? "DEAD" : "alive again");
+            if (s.cutscene != prev_.cutscene) out(emit, s, "cutscene %s", s.cutscene ? "on" : "off");
+            if (s.controllable != prev_.controllable)
+                out(emit, s, "player control %s", s.controllable ? "on" : "off");
+            if (s.faded != prev_.faded) out(emit, s, "screen %s", s.faded ? "faded out" : "visible");
+            if (s.paused != prev_.paused) out(emit, s, "game %s", s.paused ? "paused" : "resumed");
+        }
+        prev_ = s;
+        if (!polled_ || s.now - lastPoll_ >= PollMs) {
+            polled_ = true;
+            lastPoll_ = s.now;
+            for (std::size_t i = 0; i < names_.size(); ++i) {
+                const signed char now = isRunning(names_[i]) ? 1 : 0;
+                if (now == running_[i]) continue;
+                if (running_[i] < 0) {
+                    if (now) out(emit, s, "script \"%s\" already running", names_[i].c_str());
+                } else {
+                    out(emit, s, "script \"%s\" %s", names_[i].c_str(), now ? "STARTED" : "ended");
+                }
+                running_[i] = now;
+            }
+        }
+    }
+
+private:
+    void add(const char* name) {
+        std::string clean;
+        for (const char* p = name; *p && clean.size() < 47; ++p) {
+            const char c = *p;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '_' || c == '.' || c == '-')
+                clean.push_back(c);
+        }
+        if (clean.empty() || names_.size() >= MaxNames) return;
+        for (const auto& known : names_)
+            if (known == clean) return;
+        names_.push_back(clean);
+        running_.push_back(-1);
+    }
+
+    template <class Emit, class... Args>
+    void out(Emit&& emit, const Sample& s, const char* format, Args... args) {
+        char body[192], line[320];
+        std::snprintf(body, sizeof body, format, args...);
+        std::snprintf(line, sizeof line, "Probe t=%llu pos=(%.0f,%.0f,%.0f) ui=%d: %s",
+                      static_cast<unsigned long long>(s.now), s.pos.x, s.pos.y, s.pos.z,
+                      s.ui ? 1 : 0, body);
+        ++lines_;
+        emit(static_cast<const char*>(line));
+        if (lines_ == MaxLines) emit("Probe: line limit reached, no more probe lines this session");
+    }
+
+    std::vector<std::string> names_;
+    std::vector<signed char> running_;
+    Sample prev_{};
+    u64 lastPoll_{};
+    std::size_t lines_{};
+    bool seen_{}, polled_{};
+};
 
 class Gameplay {
 public:
@@ -1686,8 +1783,15 @@ public:
         if (propSyncEnabled_) log(log_, "Host-authoritative prop sync enabled by RDRCoop.ini");
         pauseMode_ = std::clamp(
             static_cast<int>(GetPrivateProfileIntA("Pause", "Mode", 2, ini_.c_str())), 0, 2);
-        log(log_, "Pause mode %d (0 = game default, 1 = hide Esc/M while online, 2 = menu opens and the world keeps running)",
+        log(log_, "Pause mode %d (0 = game default, 1 = no pause while online, 2 = keep the world running)",
             pauseMode_);
+        probeEnabled_ = GetPrivateProfileIntA("Probe", "Missions", 1, ini_.c_str()) != 0;
+        std::array<char, 512> probeScripts{};
+        GetPrivateProfileStringA("Probe", "Scripts", "", probeScripts.data(),
+                                 static_cast<DWORD>(probeScripts.size()), ini_.c_str());
+        probe_.configure(probeScripts.data());
+        log(log_, "Mission probe %s (%zu script names; [Probe] Missions=0 turns it off, Scripts=a,b adds names)",
+            probeEnabled_ ? "on" : "off", probe_.count());
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
     }
@@ -1716,6 +1820,26 @@ public:
             }
         }
         const bool canPlay = local && !cutscene && !paused;
+        if (probeEnabled_) {
+            MissionProbe::Sample sample{};
+            sample.now = now;
+            sample.local = local;
+            sample.cutscene = cutscene;
+            sample.paused = pausedRaw;
+            sample.ui = uiCapturesInput();
+            sample.faded = native<BOOL>(N::HudIsFaded) != FALSE;
+            if (local && valid(local)) {
+                sample.dead = native<BOOL>(N::IsDead, local) != FALSE;
+                sample.controllable = native<BOOL>(N::IsPlayerControllable, 0) != FALSE;
+                sample.pos = position(local);
+            }
+            probe_.update(
+                sample,
+                [](const std::string& name) {
+                    return native<BOOL>(N::NamedScriptRunning, name.c_str()) != FALSE;
+                },
+                [this](const char* line) { log(log_, "%s", line); });
+        }
         const auto previous = active_;
         if (local) {
             active_ = characterOf(local);
@@ -1728,7 +1852,7 @@ public:
             const bool dead = native<BOOL>(N::IsDead, local) != FALSE;
             if (dead && !localDead_) network_.queueEvent(EventKind::Died, 0, 0);
             localDead_ = dead;
-            if (network_.connected() && now >= nextShotEvent_ && !uiCapturesInput() && !pausedRaw &&
+            if (network_.connected() && now >= nextShotEvent_ && !uiCapturesInput() &&
                 weaponDrawn(local) && native<BOOL>(N::LeftMouse)) {
                 const auto weapon = native<int>(N::WeaponInHand, local);
                 if (knownWeapon(static_cast<i16>(weapon))) {
@@ -1785,11 +1909,6 @@ public:
         // menu opened by other means, such as losing focus, can still be closed).
         blockPauseKeysForInput.store(pauseMode_ == 1 && online && local && !cutscene && !pausedRaw,
                                      std::memory_order_relaxed);
-        // Mode 2 keeps the world running behind the pause menu. SET_PLAYER_CONTROL is not enough
-        // there (the unpause restores control), so the DirectInput gate also hides the mouse
-        // movement and every key the menu does not use from the game.
-        pauseMenuInputLockForInput.store(pauseMode_ == 2 && online && local && pausedRaw,
-                                         std::memory_order_relaxed);
     }
 
 private:
@@ -2344,6 +2463,8 @@ private:
     bool gameInputLocked_{}, playerWasControllable_{};
     int pauseMode_{2}, pauseLogs_{}, pauseTransitionLogs_{};
     bool lastPausedRaw_{};
+    bool probeEnabled_{true};
+    MissionProbe probe_;
 };
 
 std::mutex keyMutex;
@@ -2513,7 +2634,6 @@ constexpr GUID DiIidDirectInput8A{0xBF798030, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D,
 constexpr GUID DiIidDirectInput8W{0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
 constexpr GUID DiGuidSysKeyboard{0x6F1D2B61, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 constexpr DWORD DiDeviceTypeKeyboard = 0x13;
-constexpr DWORD DiDeviceTypeMouse = 0x12;
 constexpr std::size_t DiKeyEscape = 0x01, DiKeyM = 0x32;   // DirectInput scan codes
 
 void** diVtables[2]{};
@@ -2524,7 +2644,6 @@ std::atomic<int> diGateState{};   // 0 not installed, 1 installed, -1 failed
 std::atomic<int> diGateStep{};
 std::atomic<DWORD> diGateError{};
 std::atomic<unsigned> diStateReads{}, diStateHidden{}, diDataCalls{}, diDataHidden{};
-std::atomic<unsigned> diPauseKeysLocked{}, diPauseMouseLocked{};
 
 bool keyboardHiddenFromGame() {
     return menuVisibleForInput.load(std::memory_order_relaxed) ||
@@ -2544,39 +2663,9 @@ bool diIsKeyboard(void* device) {
            (caps.devType & 0xFF) == DiDeviceTypeKeyboard;
 }
 
-bool diIsMouse(void* device) {
-    DiDevCaps caps{};
-    caps.size = sizeof(caps);
-    const auto getCapabilities =
-        reinterpret_cast<DiGetCapabilitiesFn>((*reinterpret_cast<void***>(device))[3]);
-    return SUCCEEDED(getCapabilities(device, &caps)) && (caps.devType & 0xFF) == DiDeviceTypeMouse;
-}
-
-// DirectInput scan codes the pause menu uses: Esc, Backspace, Tab, Enter, keypad Enter, Home, End,
-// the arrows and Page Up/Down. Everything else belongs to the player and is hidden meanwhile.
-bool diKeyUsedByPauseMenu(std::size_t key) {
-    switch (key) {
-    case 0x01: case 0x0E: case 0x0F: case 0x1C: case 0x9C:
-    case 0xC7: case 0xCF: case 0xC8: case 0xD0: case 0xCB: case 0xCD: case 0xC9: case 0xD1:
-        return true;
-    default:
-        return false;
-    }
-}
-
 HRESULT STDMETHODCALLTYPE diHookedGetDeviceState(void* device, DWORD size, LPVOID data) {
     const HRESULT result = diRealGetDeviceState[diSlotOf(device)](device, size, data);
-    if (FAILED(result) || !data) return result;
-    if (size != 256) {   // 256 bytes = keyboard state; 16/20 bytes = DIMOUSESTATE(2): lX, lY, lZ, buttons
-        if ((size == 16 || size == 20) &&
-            pauseMenuInputLockForInput.load(std::memory_order_relaxed) && diIsMouse(device)) {
-            auto* axes = static_cast<LONG*>(data);
-            axes[0] = 0;   // lX
-            axes[1] = 0;   // lY
-            diPauseMouseLocked.fetch_add(1, std::memory_order_relaxed);
-        }
-        return result;
-    }
+    if (FAILED(result) || size != 256 || !data) return result;   // 256 bytes = keyboard state
     diStateReads.fetch_add(1, std::memory_order_relaxed);
     auto* keys = static_cast<BYTE*>(data);
     const bool hidden = keyboardHiddenFromGame();
@@ -2594,11 +2683,6 @@ HRESULT STDMETHODCALLTYPE diHookedGetDeviceState(void* device, DWORD size, LPVOI
     if (blockPauseKeysForInput.load(std::memory_order_relaxed)) {
         keys[DiKeyEscape] = 0;
         keys[DiKeyM] = 0;
-    }
-    if (pauseMenuInputLockForInput.load(std::memory_order_relaxed)) {
-        for (std::size_t i = 0; i < 256; ++i)
-            if (!diKeyUsedByPauseMenu(i)) keys[i] = 0;
-        diPauseKeysLocked.fetch_add(1, std::memory_order_relaxed);
     }
     return result;
 }
@@ -2734,7 +2818,7 @@ void scriptMain() {
     Gameplay game(root);
     DWORD lastHookError{};
     int lastLowLevelState{}, lastGateState{};
-    bool loggedStateRead{}, loggedStateHidden{}, loggedDataCall{}, loggedDataHidden{}, loggedSwallow{}, loggedPauseKeys{}, loggedPauseMouse{};
+    bool loggedStateRead{}, loggedStateHidden{}, loggedDataCall{}, loggedDataHidden{}, loggedSwallow{};
     startLowLevelHook();
     installDirectInputGate();
     for (;;) {
@@ -2779,14 +2863,6 @@ void scriptMain() {
         if (!loggedDataHidden && diDataHidden.load(std::memory_order_relaxed)) {
             loggedDataHidden = true;
             log(root / L"RDRCoop.log", "DirectInput: buffered keyboard events dropped (HUD or chat open)");
-        }
-        if (!loggedPauseKeys && diPauseKeysLocked.load(std::memory_order_relaxed)) {
-            loggedPauseKeys = true;
-            log(root / L"RDRCoop.log", "DirectInput: player keys hidden while the pause menu is open");
-        }
-        if (!loggedPauseMouse && diPauseMouseLocked.load(std::memory_order_relaxed)) {
-            loggedPauseMouse = true;
-            log(root / L"RDRCoop.log", "DirectInput: mouse movement hidden while the pause menu is open");
         }
         if (!loggedSwallow) {
             const int swallowed = lowLevelFirstSwallowed.load(std::memory_order_relaxed);
