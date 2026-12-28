@@ -26,6 +26,6 @@ This license covers the source code and documentation authored in this
 repository only. It does not cover, and this repository does not distribute:
 
   * Red Dead Redemption / RDR.exe or any Rockstar Games or Take-Two assets,
-  * ScriptHookRDR (headers and import library), which you must obtain yourself
-    under its own terms,
+  * ScriptHookRDR (runtime binaries, SDK headers, and import library), which you
+    must obtain yourself under its own terms,
   * MinHook (MIT, Tsuda Kageyu), fetched separately as a dependency.

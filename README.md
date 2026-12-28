@@ -97,16 +97,20 @@ Protocol v9 has not been tested in game. Both players must use the same protocol
 
 * Red Dead Redemption 1 PC, build `1.0.42.49788435` (checked at load; other builds are refused)
 * [ScriptHookRDR](https://www.nexusmods.com/reddeadredemption/mods/164) (`dinput8.dll` and `ScriptHookRDR.dll` next to `RDR.exe`)
-* [ScriptHookRDR SDK](https://github.com/youneedsomemilk/RDR1-Example-Script) — included as
-  `third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip`; the archive contains its headers and library
+* ScriptHookRDR SDK (headers and `ScriptHookRDR.lib`). This repository does not
+  ship those files. Obtain them from the
+  [ScriptHookRDR Nexus page](https://www.nexusmods.com/reddeadredemption/mods/164)
+  (Software Development Kit) or from
+  [Rage-Modding-Collective/RDR1-Example-Script](https://github.com/Rage-Modding-Collective/RDR1-Example-Script).
+  Point `RDR_SDK` at the folder that contains `inc/` and `lib/ScriptHookRDR.lib`.
 * MSVC 2022 (x64) and CMake 3.20+
 * MinHook (vendored upstream, not included): `git clone --depth 1 https://github.com/TsudaKageyu/minhook third_party/minhook`
 
 ## Build
 
 ```powershell
-Expand-Archive -LiteralPath third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip -DestinationPath build/sdk -Force
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=build/sdk/sdk
+git clone --depth 1 https://github.com/Rage-Modding-Collective/RDR1-Example-Script build/scripthook-sdk
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=build/scripthook-sdk
 cmake --build build --config Release
 ```
 
@@ -124,7 +128,7 @@ unchanged compiler outputs can be reused on later runs.
 The research probe is a separate project:
 
 ```bash
-cmake -S probe -B probe/build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=/path/to/ScriptHook-example
+cmake -S probe -B probe/build -G "Visual Studio 17 2022" -A x64 -DRDR_SDK=/path/to/sdk
 cmake --build probe/build --config Release
 ```
 
@@ -196,7 +200,7 @@ python tools/disasm_xref.py "path/to/RDR.exe" --find snuSocket --find NetSession
 
 ## Disclaimer
 
-* No game code, assets, `RDR.exe` or ScriptHookRDR binaries are distributed here.
+* No game code, assets, `RDR.exe`, ScriptHookRDR runtime files, or ScriptHookRDR SDK files are distributed here.
   Addresses in `recon/` are facts about a specific retail build, published for
   interoperability and research.
 * Unofficial; not affiliated with or endorsed by Rockstar Games or Take-Two.

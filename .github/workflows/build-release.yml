@@ -46,16 +46,17 @@ jobs:
         env:
           WORKSPACE: ${{ github.workspace }}
         run: |
-          $archive = Join-Path $env:WORKSPACE "third_party/ScriptHookRDR/ScriptHookRDR-SDK.zip"
-          $unpacked = Join-Path $env:WORKSPACE "build/sdk"
-          if (-not (Test-Path $archive)) {
-            throw "The checked-in ScriptHookRDR SDK archive is missing."
+          $sdk = Join-Path $env:WORKSPACE "build/scripthook-sdk"
+          if (Test-Path $sdk) {
+            Remove-Item -LiteralPath $sdk -Recurse -Force
           }
-          Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
-          $sdk = Join-Path $unpacked "sdk"
+          git clone --depth 1 https://github.com/Rage-Modding-Collective/RDR1-Example-Script.git $sdk
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to clone the ScriptHookRDR SDK from Rage-Modding-Collective/RDR1-Example-Script."
+          }
           if (-not (Test-Path (Join-Path $sdk "inc/main.h")) -or
               -not (Test-Path (Join-Path $sdk "lib/ScriptHookRDR.lib"))) {
-            throw "The SDK archive must contain sdk/inc/main.h and sdk/lib/ScriptHookRDR.lib."
+            throw "The ScriptHookRDR SDK must contain inc/main.h and lib/ScriptHookRDR.lib."
           }
           "path=$sdk" >> $env:GITHUB_OUTPUT
 
