@@ -172,7 +172,6 @@ python tools/disasm_xref.py "path/to/RDR.exe" --find snuSocket --find NetSession
 * No game code, assets, `RDR.exe` or ScriptHookRDR binaries are distributed here.
   Addresses in `recon/` are facts about a specific retail build, published for
   interoperability and research.
-* Single-player only. Do not use this to join or interfere with official online services.
 * Unofficial; not affiliated with or endorsed by Rockstar Games or Take-Two.
 * Use at your own risk. Back up your saves.
 
