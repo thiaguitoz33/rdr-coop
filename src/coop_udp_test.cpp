@@ -418,6 +418,19 @@ int main() {
         std::cerr << "Out-of-order packet was accepted\n";
         return 20;
     }
+    // Save/load: the local actor vanishes, so poll has no sample. The peer
+    // must stay connected past the 5 s timeout.
+    const u64 saveGapStart = t + 100;
+    for (u64 now = saveGapStart; now <= saveGapStart + 6500; now += 33) {
+        guest.poll(now, std::nullopt);
+        host.poll(now, first);
+        Sleep(1);
+    }
+    if (!host.connected() || !guest.connected() || !host.remote() || !guest.remote()) {
+        std::cerr << "Save/load gap dropped the peer\n";
+        return 39;
+    }
+    t = saveGapStart + 6500;
     guest.close();
     host.poll(t + 6000, first);
     if (host.connected() || host.remote()) return 5;
