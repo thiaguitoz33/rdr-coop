@@ -2152,6 +2152,9 @@ bool& resumeOnline() {
     return value;
 }
 
+std::atomic<int> lowLevelHookState{};   // 0 starting, 1 installed, -1 failed
+std::atomic<int> diGateState{};   // 0 not installed, 1 installed, -1 failed
+
 class Gameplay {
 public:
     explicit Gameplay(std::filesystem::path game)
@@ -2191,9 +2194,12 @@ public:
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
         log(log_, "Fame syncs from the host. Money, honor, bounty and wanted stay local.");
-        if (resumeOnline() && network_.mode() == Mode::Offline &&
-            network_.open(Mode::Guest, server_.c_str())) {
-            log(log_, "Reconnecting %s:%hu after script restart", server_.c_str(), Port);
+        if (resumeOnline() && network_.mode() == Mode::Offline) {
+            if (network_.open(Mode::Guest, server_.c_str())) {
+                log(log_, "Reconnecting %s:%hu after script restart", server_.c_str(), Port);
+            } else {
+                setError("Could not reconnect after script restart.");
+            }
         }
     }
 
@@ -2259,6 +2265,7 @@ public:
             }
             if (replica_.actor()) replica_.reset();
         }
+        noteHudError();
         if (network_.mode() != Mode::Offline && network_.timedOut() && now >= nextReconnectLog_) {
             nextReconnectLog_ = now + 4000;
             log(log_, "Reconnect: still waiting for %s:%hu", server_.c_str(), Port);
@@ -2415,6 +2422,7 @@ private:
         if (key == VK_RETURN) {
             if (!validSessionAddress(draft.c_str())) {
                 feedback_ = "Enter a valid LAN, Radmin, or localhost IPv4 address.";
+                setError(feedback_.c_str());
                 replaceAddress_ = true;
                 return;
             }
@@ -2568,6 +2576,7 @@ private:
         if (network_.mode() == Mode::Offline && !validSessionAddress(server_.c_str())) {
             beginAddressEdit();
             feedback_ = "Enter a localhost, LAN or Radmin IPv4 address.";
+            setError(feedback_.c_str());
             return;
         }
         feedback_.clear();
@@ -2580,6 +2589,7 @@ private:
         } else {
             log(log_, "Winsock error %d for %s:%hu", network_.error(), server_.c_str(), Port);
             feedback_ = "Could not open UDP socket.";
+            setError(feedback_.c_str());
         }
         replica_.reset();
         history_ = {};
@@ -2608,6 +2618,7 @@ private:
                 choice.name, native<int>(N::ActorEnum, local),
                 native<int>(N::ActorVariation, local));
             feedback_ = "Character change did not complete.";
+            setError(feedback_.c_str());
             requested_ = NoCharacter;
         } else if (!switched_ && native<BOOL>(N::ActorLoaded, choice.model, 0)) {
             switched_ = true;
@@ -2871,16 +2882,54 @@ private:
         nameTag(replica_.actor(), tag, log_, local);
     }
 
+    void setError(const char* text) {
+        error_ = text ? text : "";
+        if (!error_.empty() && loggedError_ != error_) {
+            loggedError_ = error_;
+            log(log_, "%s", error_.c_str());
+        }
+    }
+
+    const char* hudError() {
+        if (network_.faultText()[0]) return network_.faultText();
+        if (network_.error()) {
+            formatFault(socketError_, sizeof(socketError_), Fault::Socket, 0, 0, network_.error());
+            return socketError_;
+        }
+        if (diGateState.load(std::memory_order_acquire) < 0) return "Keyboard input gate failed.";
+        if (lowLevelHookState.load(std::memory_order_acquire) < 0) return "Keyboard hook failed.";
+        if (!error_.empty()) return error_.c_str();
+        return nullptr;
+    }
+
+    void noteHudError() {
+        const char* text = hudError();
+        if (!text) {
+            loggedError_.clear();
+            if (network_.connected()) error_.clear();
+            return;
+        }
+        if (loggedError_ != text) {
+            loggedError_ = text;
+            log(log_, "%s", text);
+        }
+    }
+
     void overlay(Actor local, u64 now) {
         const bool hasPeer = network_.connected() && network_.remote() && serial_;
         const bool online = network_.mode() != Mode::Offline;
-        const char* status = hasPeer ? "CONNECTED" : network_.connected() ? "WAITING FOR PLAYER DATA" :
+        const char* errorLine = hudError();
+        const char* status = errorLine && network_.fault() == Fault::Version ? "VERSION MISMATCH" :
+            errorLine && network_.fault() == Fault::Build ? "GAME BUILD MISMATCH" :
+            errorLine && (network_.fault() == Fault::NoReply || network_.timedOut()) ? "NO SERVER REPLY" :
+            errorLine && network_.fault() == Fault::Lost ? "CONNECTION LOST" :
+            hasPeer ? "CONNECTED" : network_.connected() ? "WAITING FOR PLAYER DATA" :
             online ? "CONNECTING" : network_.timedOut() ? "NO SERVER REPLY" : "OFFLINE";
         drawRect(0.191f, 0.186f, 0.352f, 0.318f, 17, 18, 22, 221, 0.04f);
         drawText(0.030f, 0.038f, "RDRCoop", 240, 218, 172, 255, Droid, HudTitleSize, Left);
         drawText(0.030f, 0.072f, status, 228, 223, 213, 255, Droid, HudBodySize, Left);
 
-        char address[64]{}, character[100]{}, nameRow[64]{}, detail[120]{};
+        char address[64]{}, character[100]{}, nameRow[64]{}, detail[128]{};
         if (addressDraft_) {
             sprintf_s(address, replaceAddress_ ? "Server IP   [%s]" : "Server IP   %s_",
                       addressDraft_->c_str());
@@ -2906,6 +2955,8 @@ private:
             sprintf_s(detail, "Loading %s", characterName(requested_));
         } else if (now < shotFlash_) {
             sprintf_s(detail, "%s fired", network_.remoteName().c_str());
+        } else if (errorLine) {
+            sprintf_s(detail, "%s", errorLine);
         } else if (!feedback_.empty()) {
             sprintf_s(detail, "%s", feedback_.c_str());
         } else if (hasPeer) {
@@ -2914,8 +2965,6 @@ private:
                       characterLabel(remoteModel_, remoteVariation_));
         } else if (!local) {
             sprintf_s(detail, "Waiting for your Story Mode character.");
-        } else if (network_.timedOut()) {
-            sprintf_s(detail, "Check the server console and its IP.");
         }
         if (detail[0])
             drawText(0.030f, 0.258f, detail, 240, 218, 172, 255, Droid, HudBodySize, Left);
@@ -2952,7 +3001,8 @@ private:
 
     struct ChatEntry { std::string sender, text; u64 at{}; };
     std::filesystem::path log_;
-    std::string ini_, server_, playerName_{"Player"}, feedback_;
+    std::string ini_, server_, playerName_{"Player"}, feedback_, error_, loggedError_;
+    char socketError_[FaultTextBytes]{};
     std::optional<std::string> addressDraft_, nameDraft_;
     std::string chatDraft_;
     std::vector<ChatEntry> chatLog_;
@@ -3055,7 +3105,6 @@ LRESULT CALLBACK menuMouseProc(int code, WPARAM message, LPARAM details) {
 std::array<std::atomic_bool, 256> consumedLowLevelKeys{};
 std::atomic<HHOOK> lowLevelKeyboardHook{};
 std::atomic<DWORD> lowLevelThreadId{};
-std::atomic<int> lowLevelHookState{};   // 0 starting, 1 installed, -1 failed
 std::atomic<DWORD> lowLevelHookError{};
 std::atomic<int> lowLevelFirstSwallowed{};
 
@@ -3167,7 +3216,6 @@ void** diVtables[2]{};
 DiGetDeviceStateFn diRealGetDeviceState[2]{};
 DiGetDeviceDataFn diRealGetDeviceData[2]{};
 std::array<std::atomic_bool, 256> diHeldWhileHidden{};
-std::atomic<int> diGateState{};   // 0 not installed, 1 installed, -1 failed
 std::atomic<int> diGateStep{};
 std::atomic<DWORD> diGateError{};
 std::atomic<unsigned> diStateReads{}, diStateHidden{}, diDataCalls{}, diDataHidden{};
