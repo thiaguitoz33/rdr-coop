@@ -602,6 +602,47 @@ int reconnectTest() {
         first.remote()->pose.positionCm == left.pose.positionCm) return 28;
     return 0;
 }
+
+int saveGapTest() {
+    Server server;
+    UdpSession first, second;
+    if (!server.open("127.0.0.1", 0, false, false) ||
+        !first.open(Mode::Guest, "127.0.0.1", server.port()) ||
+        !second.open(Mode::Guest, "127.0.0.1", server.port())) return 40;
+
+    Sample left{};
+    left.model = Characters[0].model;
+    left.pose.id = 2;
+    left.pose.rotation = packRotation({0.f, 0.f, 0.f, 1.f}).value();
+    if (!quantizePosition({-20.f, 1.f, 7.f}, left.pose.cell, left.pose.positionCm)) return 41;
+    Sample right = left;
+    right.model = Characters[2].model;
+    if (!quantizePosition({-18.f, 1.f, 7.f}, right.pose.cell, right.pose.positionCm)) return 42;
+
+    for (u64 now = 0; now <= 2000; now += 33) {
+        first.poll(now, left);
+        second.poll(now, right);
+        server.tick(now);
+        first.poll(now + 1, left);
+        second.poll(now + 1, right);
+        Sleep(1);
+    }
+    if (server.peers() != 2 || !first.connected() || !second.connected() ||
+        !first.remote() || !second.remote()) return 43;
+
+    // First player is in a save/load gap: no local sample for longer than 5 s.
+    for (u64 now = 2100; now <= 8600; now += 33) {
+        first.poll(now, std::nullopt);
+        second.poll(now, right);
+        server.tick(now);
+        first.poll(now + 1, std::nullopt);
+        second.poll(now + 1, right);
+        Sleep(1);
+    }
+    if (server.peers() != 2 || !first.connected() || !second.connected() ||
+        !first.remote() || !second.remote()) return 44;
+    return 0;
+}
 }
 
 int main(int argc, char** argv) {
@@ -616,10 +657,12 @@ int main(int argc, char** argv) {
             const int relay = test(false);
             const int solo = test(true);
             const int reconnect = reconnectTest();
-            if (relay || solo || reconnect)
+            const int saveGap = saveGapTest();
+            if (relay || solo || reconnect || saveGap)
                 std::cerr << "Relay test " << relay << ", solo test " << solo
-                          << ", reconnect test " << reconnect << '\n';
-            return relay || solo || reconnect ? 1 : 0;
+                          << ", reconnect test " << reconnect
+                          << ", save-gap test " << saveGap << '\n';
+            return relay || solo || reconnect || saveGap ? 1 : 0;
         } else if (arg == "--host" || arg == "--solo") {
             mode = std::string(arg);
             if (i + 1 < argc && argv[i + 1][0] != '-') address = argv[++i];
