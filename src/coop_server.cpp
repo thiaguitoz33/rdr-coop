@@ -137,7 +137,11 @@ public:
             if (peer.guest && now - peer.lastSeen > 5000) {
                 if (peer.confirmed) std::cout << "Player disconnected." << std::endl;
                 peer = {};
-                if (solo_) patrol_.reset();
+                if (solo_) {
+                    patrol_.reset();
+                    soloEpoch_.reset();
+                    nextSoloAt_ = 0;
+                }
             }
         }
         for (;;) {
@@ -166,8 +170,15 @@ public:
             auto& peer = peers_[i];
             if (solo_ && peer.confirmed && peer.count && now - peer.poseAt < 950 &&
                 now >= nextSoloAt_) {
-                nextSoloAt_ = now + StateSendIntervalMs;
-                const auto bot = testPartner(peer.latest, patrol_, now, ++soloTick_);
+                // Stamp the partner from wall time. Sleep(33) plus
+                // nextSoloAt_ = now + 34 ms used to send every ~66 ms while
+                // ++soloTick_ still counted 34 ms per packet, so the client
+                // queue grew by tens of seconds.
+                if (!soloEpoch_) soloEpoch_ = now;
+                const u32 tick = static_cast<u32>((now - *soloEpoch_) / StateSendIntervalMs);
+                nextSoloAt_ = *soloEpoch_ + (static_cast<u64>(tick) + 1) * StateSendIntervalMs;
+                soloTick_ = tick;
+                const auto bot = testPartner(peer.latest, patrol_, now, tick);
                 if (bot) forward(peer, {bot->pose.id, *bot});
             }
             if (!solo_ && i == 1) {
@@ -419,6 +430,7 @@ private:
     int error_{};
     u64 nextStats_{}, nextSoloAt_{}, now_{};
     u32 soloTick_{};
+    std::optional<u64> soloEpoch_{};
     u64 received_{}, inbound_{}, sent_{}, outbound_{};
     HeaderFault lastMismatch_{HeaderFault::None};
     u16 lastRemoteVersion_{};
@@ -691,7 +703,7 @@ int main(int argc, char** argv) {
                       << server.port() << " through the firewall." << std::endl;
         for (;;) {
             server.tick(GetTickCount64());
-            Sleep(33);
+            Sleep(1);
         }
     }
 
@@ -739,7 +751,7 @@ int main(int argc, char** argv) {
                          "HUD and need UDP " << server.port() << " allowed through the firewall.\n";
         for (;;) {
             server.tick(GetTickCount64());
-            Sleep(33);
+            Sleep(1);
         }
     }
 }
