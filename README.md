@@ -8,11 +8,11 @@ replacement for the original multiplayer code.
 
 ## Status
 
-Protocol v9 has not been tested in game.
+v9 has not been tested in game.
 
 Working:
 
-* UDP session over LAN, Radmin/VPN or direct IP — protocol **v9** (`Hello` / `Welcome` /
+* UDP session over LAN, Radmin/VPN or direct IP — **v9** (`Hello` / `Welcome` /
   `Spawn` / `State` / `Event` / `Heartbeat` / `World` / `Door` / `Npc`). Both players must use the same protocol.
 * **ped variation sync** — the peer's real model and variation travel on the wire, so any
   ped the build can stream is replicated, not just the ten entries in the picker. An outfit
@@ -76,7 +76,7 @@ library at all, so the transport provider is genuinely absent.
 
 ## Install
 
-Protocol v9 has not been tested in game. Both players must use the same protocol.
+v9 has not been tested in game. Both players must use the same protocol.
 
 1. Use Red Dead Redemption 1 PC, build `1.0.42.49788435`. Other builds are refused at load.
 2. Install [ScriptHookRDR](https://www.nexusmods.com/reddeadredemption/mods/164): put `dinput8.dll`

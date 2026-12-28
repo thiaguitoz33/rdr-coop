@@ -3,6 +3,7 @@
 #include <windows.h>
 #include "coop_live.hpp"
 #include <cmath>
+#include <cstring>
 #include <iostream>
 
 using namespace coop;
@@ -362,6 +363,27 @@ int main() {
     auto invalid = encode({Message::Hello, 1, 0, 0, 0, {}, 0, {}}).value();
     invalid.bytes[4] = 8; // wrong protocol version
     if (decode(invalid.view()) || decode(invalid.view().first(12))) return 4;
+    const auto versionHeader = inspectHeader(invalid.view());
+    char faultLine[FaultTextBytes]{};
+    formatFault(faultLine, sizeof(faultLine), Fault::Version, versionHeader.version);
+    if (versionHeader.fault != HeaderFault::Version || versionHeader.version != 8 ||
+        std::strcmp(faultLine, "Version mismatch: local 9, remote 8") != 0) {
+        std::cerr << "Version mismatch was not reported\n";
+        return 35;
+    }
+    auto wrongBuild = encode({Message::Hello, 1, 0, 0, 0, {}, 0, {}}).value();
+    wrongBuild.bytes[6] = 1;
+    wrongBuild.bytes[7] = 0;
+    wrongBuild.bytes[8] = 0;
+    wrongBuild.bytes[9] = 0;
+    const auto buildHeader = inspectHeader(wrongBuild.view());
+    formatFault(faultLine, sizeof(faultLine), Fault::Build, 0, buildHeader.build);
+    if (decode(wrongBuild.view()) || buildHeader.fault != HeaderFault::Build ||
+        buildHeader.build != 1 ||
+        std::strcmp(faultLine, "Game build mismatch: local 49788435, remote 1") != 0) {
+        std::cerr << "Game build mismatch was not reported\n";
+        return 36;
+    }
     MessageData wild{};
     wild.kind = Message::State;
     wild.guest = 7;
@@ -399,6 +421,10 @@ int main() {
     guest.close();
     host.poll(t + 6000, first);
     if (host.connected() || host.remote()) return 5;
+    if (host.fault() != Fault::Lost || std::strcmp(host.faultText(), "Connection lost.") != 0) {
+        std::cerr << "Connection lost was not reported\n";
+        return 37;
+    }
     host.close();
     if (!guest.open(Mode::Guest, "127.0.0.1", port)) return 6;
     guest.poll(t, second);
@@ -406,6 +432,11 @@ int main() {
     if (guest.timedOut() || guest.mode() != Mode::Guest) return 7;
     guest.poll(t + ConnectTimeoutMs, second);
     if (!guest.timedOut() || guest.mode() != Mode::Guest || guest.connected()) return 8;
+    if (guest.fault() != Fault::NoReply ||
+        std::strcmp(guest.faultText(), "No server reply. Check the server console and its IP.") != 0) {
+        std::cerr << "No server reply was not reported\n";
+        return 38;
+    }
     UdpSession hostAgain;
     if (!hostAgain.open(Mode::Host, "127.0.0.1", port)) return 33;
     bool recovered{};
@@ -413,7 +444,7 @@ int main() {
     for (unsigned i = 0; i < 80 && !recovered; ++i, t += 33) {
         guest.poll(t, second);
         hostAgain.poll(t, first);
-        recovered = guest.connected() && !guest.timedOut();
+        recovered = guest.connected() && !guest.timedOut() && guest.fault() == Fault::None;
         Sleep(1);
     }
     if (!recovered) {

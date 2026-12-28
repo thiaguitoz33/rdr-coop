@@ -1,6 +1,7 @@
 #pragma once
 #include "coop_motion.hpp"
 #include <array>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <string>
@@ -335,6 +336,59 @@ inline std::optional<Datagram> encode(const MessageData& data) {
     return writer.packet;
 }
 
+enum class HeaderFault : u8 { None, Short, Magic, Version, Build };
+enum class Fault : u8 { None, Version, Build, NoReply, Lost, Socket };
+inline constexpr std::size_t FaultTextBytes = 96;
+
+struct HeaderView {
+    u16 version{};
+    u32 build{};
+    HeaderFault fault{HeaderFault::Short};
+};
+
+inline HeaderView inspectHeader(std::span<const u8> bytes) {
+    HeaderView view{};
+    if (bytes.size() < 10) return view;
+    Reader reader{bytes};
+    if (reader.get(4) != Magic) {
+        view.fault = HeaderFault::Magic;
+        return view;
+    }
+    view.version = static_cast<u16>(reader.get(2));
+    view.build = static_cast<u32>(reader.get(4));
+    if (view.version != Version) view.fault = HeaderFault::Version;
+    else if (view.build != TargetBuild) view.fault = HeaderFault::Build;
+    else view.fault = HeaderFault::None;
+    return view;
+}
+
+inline void formatFault(char* out, std::size_t size, Fault fault, u16 remoteVersion = 0,
+                        u32 remoteBuild = 0, int socketError = 0) {
+    if (!out || !size) return;
+    out[0] = 0;
+    switch (fault) {
+        case Fault::Version:
+            std::snprintf(out, size, "Version mismatch: local %u, remote %u",
+                          static_cast<unsigned>(Version), static_cast<unsigned>(remoteVersion));
+            break;
+        case Fault::Build:
+            std::snprintf(out, size, "Game build mismatch: local %u, remote %u",
+                          static_cast<unsigned>(TargetBuild), static_cast<unsigned>(remoteBuild));
+            break;
+        case Fault::NoReply:
+            std::snprintf(out, size, "No server reply. Check the server console and its IP.");
+            break;
+        case Fault::Lost:
+            std::snprintf(out, size, "Connection lost.");
+            break;
+        case Fault::Socket:
+            std::snprintf(out, size, "Network error %d.", socketError);
+            break;
+        case Fault::None:
+            break;
+    }
+}
+
 inline std::optional<MessageData> decode(std::span<const u8> bytes) {
     constexpr std::size_t Header = 31;
     if (bytes.size() < Header) return {};
@@ -547,6 +601,8 @@ public:
     bool worldAuthority() const;
     bool timedOut() const;
     int error() const;
+    Fault fault() const;
+    const char* faultText() const;
     u32 generation() const;
     u32 receivedSerial() const;
     u64 receivedAt() const;
