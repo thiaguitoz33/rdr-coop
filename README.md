@@ -8,6 +8,8 @@ replacement for the original multiplayer code.
 
 ## Status
 
+Protocol v9 has not been tested in game.
+
 Working:
 
 * UDP session over LAN, Radmin/VPN or direct IP — protocol **v6** (`Hello` / `Welcome` /

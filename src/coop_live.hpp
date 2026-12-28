@@ -12,12 +12,14 @@ inline constexpr u16 Port = 27015;
 inline constexpr u64 ConnectTimeoutMs = 8000;
 inline constexpr u32 TargetBuild = 49788435;
 inline constexpr u32 Magic = 0x31434452;
+// v9 lengthens the campaign script name so mission ids are not truncated.
+// v8 adds a called-but-unmounted horse, host fame, and campaign state.
 // v7 adds moved-prop state to v6 NPC snapshots.
 // v6 adds host-authoritative nearby NPC snapshots to v5 door sync.
 // v5 adds reliable door-state deltas to v4 mount and host-world sync.
 // v4 adds mount state and host World messages to v3 state batches.
 // v3 adds challenge-bound heartbeats and reliable health/damage events to v2.
-inline constexpr u16 Version = 7;
+inline constexpr u16 Version = 9;
 inline constexpr u8 SnapshotsPerPacket = 3;
 inline constexpr u8 NpcsPerPacket = 8;
 inline constexpr u64 NpcSendIntervalMs = 200;
@@ -29,7 +31,7 @@ inline constexpr u64 HeartbeatIntervalMs = 1000;
 // Four snapshots behind (133 ms at 30 Hz). 100 ms survived a clean LAN, but
 // jitter or a single loss pushed playback into the ceiling clamp, which read as
 // choppy motion. 133 ms still feels immediate.
-inline constexpr u64 PlayoutDelayMs = 20;
+inline constexpr u64 PlayoutDelayMs = 133;
 inline constexpr u64 ResendEventMs = 120;
 inline constexpr unsigned DoorAttempts = 6;
 // World state changes slowly (engine clock, weather), so one message a second
@@ -64,9 +66,10 @@ inline constexpr u16 LivePoseFlags = Aiming | GoldWeapon | Frozen | TestPartner;
 // Activity bits travel beside the pose so the replica can be driven by the same
 // task the peer is in instead of guessing from velocity.
 inline constexpr u16 Crouched = 1, Drawn = 2, Sprinting = 4, Mounted = 8,
-                     Airborne = 16, Jumping = 32;
+                     Airborne = 16, Jumping = 32, HorsePresent = 64;
 inline constexpr u16 LiveActivity = Crouched | Drawn | Sprinting | Mounted |
-                                    Airborne | Jumping;
+                                    Airborne | Jumping | HorsePresent;
+inline constexpr i16 JohnsWarHorse = 976;
 inline constexpr i16 NoMount = -1;
 inline constexpr u8 NpcDead = 1;
 
@@ -98,9 +101,15 @@ struct ReceivedSample {
 // Host world state. This is the script-layer stand-in for RAGE's host data
 // sync: both games then run the same deterministic population schedule, so
 // ambient peds, shop hours and patrols line up without streaming any actor.
+inline constexpr std::size_t CampaignNameBytes = 48;
+inline constexpr u8 CampaignIdle = 0, CampaignStarted = 1, CampaignFailed = 2,
+                    CampaignEnded = 3;
 struct WorldState {
     u32 timeOfDay{}; // the engine's own Time handle, applied verbatim
     u8 weather{};
+    i16 fame{-1}; // host fame; -1 means the host could not read it
+    u8 campaign{CampaignIdle};
+    std::array<char, CampaignNameBytes> campaignName{};
     bool operator==(const WorldState&) const = default;
 };
 struct DoorDelta {
@@ -202,19 +211,21 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         for (u8 i = 0; i < data.count; ++i) {
             const auto& sample = data.samples[i];
             const bool mounted = (sample.activity & Mounted) != 0;
+            const bool horse = mounted || (sample.activity & HorsePresent) != 0;
             if (!knownModel(sample.model) || !knownVariation(sample.variation) ||
                 (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon) ||
                 sample.pose.parent || (sample.pose.flags & ~LivePoseFlags) ||
                 (mounted != (sample.pose.attachmentRevision != 0)) ||
-                (mounted && (!knownModel(sample.mountModel) || sample.mountPose.parent ||
+                (horse && (!knownModel(sample.mountModel) || sample.mountPose.parent ||
                     sample.mountPose.id != sample.pose.id ||
-                    sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
-                (!mounted && sample.mountModel != NoMount) ||
+                    (mounted && sample.mountPose.attachmentRevision != sample.pose.attachmentRevision) ||
+                    (!mounted && sample.mountPose.attachmentRevision))) ||
+                (!horse && sample.mountModel != NoMount) ||
                 (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u)) return {};
             const auto snapshot = encodeSnapshot(0, sample.pose.id, {&sample.pose, 1});
             if (!snapshot) return {};
             const auto mountSnapshot = encodeSnapshot(0, sample.pose.id,
-                {mounted ? &sample.mountPose : &sample.pose, 1});
+                {horse ? &sample.mountPose : &sample.pose, 1});
             if (!mountSnapshot) return {};
             writer.put(sample.tick, 4);
             writer.put(static_cast<u16>(sample.model), 2);
@@ -222,8 +233,8 @@ inline std::optional<Datagram> encode(const MessageData& data) {
             writer.put(sample.activity, 2);
             writer.put(static_cast<u16>(sample.weapon), 2);
             for (auto byte : snapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
-            writer.put(static_cast<u16>(mounted ? sample.mountModel : NoMount), 2);
-            writer.put(mounted ? sample.mountId : 0u, 4);
+            writer.put(static_cast<u16>(horse ? sample.mountModel : NoMount), 2);
+            writer.put(horse ? sample.mountId : 0u, 4);
             for (auto byte : mountSnapshot->view().subspan(HeaderBytes + 1)) writer.put(byte, 1);
         }
         writer.put(data.ackEvent, 4);
@@ -240,9 +251,16 @@ inline std::optional<Datagram> encode(const MessageData& data) {
         if (!data.guest || !data.host || data.serial) return {};
     } else if (data.kind == Message::World) {
         if (!data.guest || !data.host || data.serial ||
-            !data.world.timeOfDay || data.world.weather >= 6) return {};
+            !data.world.timeOfDay || data.world.weather >= 6 ||
+            data.world.fame < -1 || data.world.fame > 10000 ||
+            data.world.campaign > CampaignEnded ||
+            !validCString(data.world.campaignName, true)) return {};
         writer.put(data.world.timeOfDay, 4);
         writer.put(data.world.weather, 1);
+        writer.put(static_cast<u16>(data.world.fame), 2);
+        writer.put(data.world.campaign, 1);
+        for (const auto character : data.world.campaignName)
+            writer.put(static_cast<u8>(character), 1);
     } else if (data.kind == Message::Door) {
         if (!data.guest || !data.host || data.serial || !data.door.id) return {};
         for (const auto coordinate : data.door.probe) {
@@ -352,6 +370,7 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                 sample.weapon = static_cast<i16>(reader.get(2));
                 sample.mountModel = NoMount;
                 const bool mounted = (sample.activity & Mounted) != 0;
+                const bool horse = mounted || (sample.activity & HorsePresent) != 0;
                 if (!knownModel(sample.model) || !knownVariation(sample.variation) ||
                     (sample.activity & ~LiveActivity) || !knownWeapon(sample.weapon)) return {};
                 std::array<u8, 1 + PoseBytes> payload{};
@@ -367,10 +386,11 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
                 reader.bytes = reader.bytes.subspan(PoseBytes);
                 if (!decodeSnapshot(Reader{payload}, {&sample.mountPose, 1}) ||
                     sample.mountPose.parent ||
-                    (mounted && (!knownModel(sample.mountModel) ||
+                    (horse && (!knownModel(sample.mountModel) ||
                         sample.mountPose.id != sample.pose.id ||
-                        sample.mountPose.attachmentRevision != sample.pose.attachmentRevision)) ||
-                    (!mounted && sample.mountModel != NoMount)) return {};
+                        (mounted && sample.mountPose.attachmentRevision != sample.pose.attachmentRevision) ||
+                        (!mounted && sample.mountPose.attachmentRevision))) ||
+                    (!horse && sample.mountModel != NoMount)) return {};
                 if (i && sample.pose.id != data.samples[0].pose.id) return {};
                 if (i && sample.tick - data.samples[i - 1].tick >= 0x80000000u) return {};
                 data.samples[i] = sample;
@@ -380,10 +400,17 @@ inline std::optional<MessageData> decode(std::span<const u8> bytes) {
             break;
         }
         case Message::World: {
-            if (!data.host || reader.bytes.size() != 5) return {};
+            if (!data.host || reader.bytes.size() != 4 + 1 + 2 + 1 + CampaignNameBytes) return {};
             data.world.timeOfDay = reader.scalar<u32>();
             data.world.weather = reader.scalar<u8>();
-            if (!data.world.timeOfDay || data.world.weather >= 6) return {};
+            data.world.fame = reader.scalar<i16>();
+            data.world.campaign = reader.scalar<u8>();
+            for (auto& character : data.world.campaignName)
+                character = static_cast<char>(reader.scalar<u8>());
+            if (!data.world.timeOfDay || data.world.weather >= 6 ||
+                data.world.fame < -1 || data.world.fame > 10000 ||
+                data.world.campaign > CampaignEnded ||
+                !validCString(data.world.campaignName, true)) return {};
             break;
         }
         case Message::Door: {

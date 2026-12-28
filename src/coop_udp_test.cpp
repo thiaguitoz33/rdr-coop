@@ -73,6 +73,20 @@ bool motionHistoryTest() {
     state.samples[0].mountModel = NoMount;
     if (encode(state)) return false;
 
+    auto called = player(2, Characters[0].model, Characters[0].outfit, NoWeapon);
+    called.activity = HorsePresent;
+    called.mountModel = JohnsWarHorse;
+    called.mountPose = called.pose;
+    if (!quantizePosition({3.f, 0.f, 0.f}, called.mountPose.cell, called.mountPose.positionCm))
+        return false;
+    state.samples[0] = called;
+    const auto calledPacket = encode(state);
+    const auto calledDecoded = calledPacket ? decode(calledPacket->view()) : std::nullopt;
+    if (!calledDecoded || !(calledDecoded->samples[0].activity & HorsePresent) ||
+        (calledDecoded->samples[0].activity & Mounted) ||
+        calledDecoded->samples[0].mountModel != JohnsWarHorse ||
+        calledDecoded->samples[0].pose.attachmentRevision) return false;
+
     MotionHistory mountHistory;
     Pose horseFirst = mounted.mountPose, horseLast = mounted.mountPose;
     if (!quantizePosition({4.f, 0.f, 0.f}, horseLast.cell, horseLast.positionCm) ||
@@ -254,6 +268,13 @@ int main() {
     WorldState published{};
     published.timeOfDay = 43200;
     published.weather = 3;
+    published.fame = 1200;
+    published.campaign = CampaignStarted;
+    published.campaignName[0] = 't';
+    published.campaignName[1] = 'w';
+    published.campaignName[2] = 'i';
+    published.campaignName[3] = 'n';
+    published.campaignName[4] = 0;
     host.submitWorld(published);
     for (unsigned i = 0; i < 40 && !guest.world(); ++i, t += 33) {
         host.poll(t, first);
@@ -261,7 +282,10 @@ int main() {
         Sleep(1);
     }
     if (!guest.world() || guest.world()->timeOfDay != published.timeOfDay ||
-        guest.world()->weather != published.weather) {
+        guest.world()->weather != published.weather ||
+        guest.world()->fame != published.fame ||
+        guest.world()->campaign != published.campaign ||
+        guest.world()->campaignName != published.campaignName) {
         std::cerr << "World state not relayed\n";
         return 15;
     }
@@ -336,7 +360,7 @@ int main() {
 
     // Reject malformed tags before they can select a native actor enum.
     auto invalid = encode({Message::Hello, 1, 0, 0, 0, {}, 0, {}}).value();
-    invalid.bytes[4] = 9; // wrong protocol version
+    invalid.bytes[4] = 8; // wrong protocol version
     if (decode(invalid.view()) || decode(invalid.view().first(12))) return 4;
     MessageData wild{};
     wild.kind = Message::State;
@@ -381,6 +405,20 @@ int main() {
     guest.poll(t + ConnectTimeoutMs - 1, second);
     if (guest.timedOut() || guest.mode() != Mode::Guest) return 7;
     guest.poll(t + ConnectTimeoutMs, second);
-    if (!guest.timedOut() || guest.mode() != Mode::Offline || guest.connected()) return 8;
+    if (!guest.timedOut() || guest.mode() != Mode::Guest || guest.connected()) return 8;
+    UdpSession hostAgain;
+    if (!hostAgain.open(Mode::Host, "127.0.0.1", port)) return 33;
+    bool recovered{};
+    t += ConnectTimeoutMs;
+    for (unsigned i = 0; i < 80 && !recovered; ++i, t += 33) {
+        guest.poll(t, second);
+        hostAgain.poll(t, first);
+        recovered = guest.connected() && !guest.timedOut();
+        Sleep(1);
+    }
+    if (!recovered) {
+        std::cerr << "Guest stayed timed out after the host came back\n";
+        return 34;
+    }
     std::cout << "Winsock loopback passed: cadence, burst drain, ordering, ped/mount sync, playout, world, doors, events\n";
 }

@@ -6,12 +6,16 @@
 
 #include "coop_live.hpp"
 #include "rdr_native_vector.hpp"
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <numbers>
+#include <optional>
 #include <atomic>
 #include <mutex>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <string_view>
@@ -56,11 +60,17 @@ constexpr UINT64 ActorEnum = 0x0B28E9EC, ActorEnumName = 0x990614C1;
 constexpr UINT64 ActorVariation = 0xB54567B9, SetVariation = 0x7AB17813;
 constexpr UINT64 SwitchPlayer = 0x95FBA0B0, RequestActor = 0xB0A79FEE, ActorLoaded = 0x7DF72579;
 constexpr UINT64 CreateLayout = 0x6CA53214, CreateActor = 0x8D67F397, DestroyActor = 0x8BD21869;
+// Player John/Jack are actor enums 0 and 1. CREATE_ACTOR_IN_LAYOUT cannot keep
+// those enums, so the replica was coming out as laborer NPCs 172/173.
+constexpr UINT64 CreatePlayerActor = 0x6A307D5F;
 constexpr UINT64 DestroyLayout = 0xC1756F39, ObjectValid = 0xD7E7187B;
 constexpr UINT64 Position = 0x99BD9D6F, Velocity = 0xAD6AF65C, Heading = 0x42DE39F0;
 constexpr UINT64 SetHeading = 0xECE8520B, Teleport = 0x2D54B916;
 constexpr UINT64 IsFrozen = 0x9C12BD5A, SetFrozen = 0x13E6B5EE;
 constexpr UINT64 Invulnerable = 0xE38EF526, AllowBump = 0xC52B5F18;
+constexpr UINT64 CanBump = 0xB9744BE7, NmBump = 0xEB7B0FAA;
+constexpr UINT64 IsShooting = 0x4B441DC4, BlindFiring = 0x6396ABB7;
+constexpr UINT64 AllowShooting = 0x937E1760, FireProjectile = 0x195A4286;
 constexpr UINT64 GroundIntersection = 0x6AD8EEAF, SetDrawActor = 0xE6644CE5;
 constexpr UINT64 Camera = 0x6B7677BF, CameraDirection = 0xBBD1078A, CameraPosition = 0x4A65F0B7;
 constexpr UINT64 CameraUp = 0x94A10ECD, CameraFov = 0x7B302F36, CameraAspect = 0xCE01609D;
@@ -77,9 +87,13 @@ constexpr UINT64 BlipName = 0xDC249B12, Project = 0xBB3CDF72;
 constexpr UINT64 IsPaused = 0x57246C02, UnpauseGame = 0x0BF2CD82;
 constexpr UINT64 CutscenePlaying = 0xA61FA36B;
 constexpr UINT64 HudIsFaded = 0x4EFFFC06, NamedScriptRunning = 0x4417C9F2;
+constexpr UINT64 ActorFaction = 0x52E2A611, SetActorFaction = 0xCC63951A;
+constexpr UINT64 FactionValid = 0x5E2F718D, FactionLawful = 0xB58013D7;
 constexpr UINT64 IsPlayerControllable = 0x9613C2D0, SetPlayerControl = 0xD17AFCD8;
-constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F;
+constexpr UINT64 IsRiding = 0xA6BBE769, GetActorsHorse = 0x8DDE894F, GetMount = 0xDD31EC4E;
+constexpr UINT64 IsHorse = 0xDB0D0478, HorseFollow = 0xE44DCE87;
 constexpr UINT64 ActorMountActor = 0xC28242F4, ActorDismountNow = 0x0666B436;
+constexpr UINT64 SetNotoriety = 0x4B0D6152;
 constexpr UINT64 IsCrouching = 0xF6BF4242, IsWeaponDrawn = 0xAB5FB5AC, IsDead = 0x0D798FFE;
 constexpr UINT64 IsJumping = 0xDFF96719, IsOnGround = 0x709EC06C;
 constexpr UINT64 ActorHealth = 0xF246F15D, ActorMaxHealth = 0xB69A84AF;
@@ -128,6 +142,56 @@ DWORD menuKeyboardThread{};
 HMODULE pluginModule{};
 
 bool valid(Actor actor) { return actor && native<BOOL>(N::ActorValid, actor); }
+bool playerStoryModel(int model) { return model == 0 || model == 1; }
+
+// pause.c reads Global_54086[0]=money, [1]=honor, [3]=fame and writes fame with
+// SET_PLAYER_CURRENT_NOTORIETY. Money, honor and bounty stay on each machine.
+constexpr int StatsGlobal = 54086, StatMoney = 0, StatHonor = 1, StatFame = 3;
+
+std::optional<float> readStoryStat(int index) {
+    auto* slot = getGlobalPtr(StatsGlobal + index);
+    if (!slot) return {};
+    float value{};
+    std::memcpy(&value, slot, sizeof(value));
+    if (!std::isfinite(value)) return {};
+    return value;
+}
+
+std::optional<i16> readFame() {
+    const auto value = readStoryStat(StatFame);
+    if (!value || *value < 0.f || *value > 10000.f) return {};
+    return static_cast<i16>(std::lround(*value));
+}
+
+void writeFame(i16 fame) {
+    if (fame < 0 || fame > 10000) return;
+    const float value = static_cast<float>(fame);
+    native<int>(N::SetNotoriety, 0, value);
+    if (auto* slot = getGlobalPtr(StatsGlobal + StatFame))
+        std::memcpy(slot, &value, sizeof(value));
+}
+
+bool horseAlive(Actor horse) {
+    return valid(horse) && native<BOOL>(N::IsHorse, horse) && !native<BOOL>(N::IsDead, horse);
+}
+
+// GET_WEAPON_CATEGORY_FROM_ENUM is listed in NativeDB but its hash is absent
+// from this RDR.exe, so replica shots map eWeaponEnum to eWeaponCategory here.
+int weaponCategory(int weapon) {
+    if (weapon >= 0 && weapon <= 3) return 39;    // pistol
+    if (weapon >= 4 && weapon <= 7) return 40;    // revolver
+    if (weapon >= 8 && weapon <= 11) return 41;   // repeater
+    if (weapon >= 12 && weapon <= 14) return 42;  // rifle
+    if (weapon >= 15 && weapon <= 18) return 43;  // shotgun
+    if (weapon >= 19 && weapon <= 20) return 44;  // sniper
+    if (weapon == 23 || weapon == 24) return 47;  // thrown exploding
+    if (weapon == 25 || weapon == 29) return 48;  // thrown
+    if (weapon == 30) return 52;                  // bow
+    if (weapon == 31) return 42;                  // antitank rifle
+    if (weapon == 34) return 43;                  // blunderbuss
+    if (weapon >= 35 && weapon <= 37) return 48;  // zombie thrown
+    return -1;
+}
 std::optional<u16> actorHealthPermille(Actor actor) {
     if (!valid(actor)) return {};
     const auto maximum = native<float>(N::ActorMaxHealth, actor);
@@ -264,8 +328,18 @@ class Replica {
 public:
     Actor actor() const { return actor_; }
     Actor mountActor() const { return mountActor_; }
+    bool dead() const { return actor_ && valid(actor_) && native<BOOL>(N::IsDead, actor_); }
+    void setPeerDown(bool down) { peerDown_ = down; }
+    void noteShot(i16 weapon) { pendingShot_ = weapon; }
     bool applyHealth(u16 health) {
         if (!actor_ || !valid(actor_)) return false;
+        if (health == 0) {
+            setActorHealthPermille(actor_, 0, false);
+            if (!native<BOOL>(N::IsDead, actor_)) native<void>(N::KillActor, actor_);
+            lastRemoteHealth_ = 0;
+            return true;
+        }
+        if (native<BOOL>(N::IsDead, actor_)) return false;
         if (!setActorHealthPermille(actor_, health, false)) return false;
         lastRemoteHealth_ = health;
         return true;
@@ -278,6 +352,9 @@ public:
         pendingModel_ = -1;
         retry_ = requestAt_ = 0;
         attachmentKnown_ = false;
+        pendingShot_ = NoWeapon;
+        peerDown_ = false;
+        lastAimYaw_ = lastAimPitch_ = 0.f;
     }
 
     void update(u64 now, const RenderPose& pose, const RenderPose* mountPose,
@@ -288,17 +365,29 @@ public:
         if (!local || !valid(local) || !finite(localPos) || !finite(dst) ||
             (dst.x == 0.f && dst.y == 0.f && dst.z == 0.f) ||
             distanceSquared(dst, localPos) > 160.f * 160.f) {
-            if (actor_ || layout_) reset();
+            if (peerDown_ || dead()) return;
+            if (actor_ || layout_) {
+                const bool tooFar = local && valid(local) && finite(localPos) && finite(dst) &&
+                                 distanceSquared(dst, localPos) > 160.f * 160.f;
+                log(path, "Replica hidden: %s", tooFar ? "partner is more than 160 m away"
+                                                    : "no local actor or no valid partner position");
+                reset();
+            }
             return;
         }
-        if (actor_ && (!valid(actor_) || actor_ == local || native<BOOL>(N::IsPlayer, actor_))) {
+        if (actor_ && (!valid(actor_) || actor_ == local)) {
+            if (peerDown_ || dead()) {
+                log(path, "Replica corpse kept (handle %d valid %d); peer down %d", actor_,
+                    valid(actor_) ? 1 : 0, peerDown_ ? 1 : 0);
+                if (!valid(actor_)) actor_ = 0;
+                return;
+            }
             log(path, "Replica actor %d went stale (valid %d, local %d); respawning in 600 ms", actor_,
                 valid(actor_) ? 1 : 0, local);
-            removeBlip();
-            actor_ = 0;
-            model_ = variation_ = pendingModel_ = -1;
+            reset();
             respawnAt_ = now + 600;
         }
+        if (!actor_ && peerDown_) return;
         const float heading = 2.f * std::atan2(pose.rotation[1], pose.rotation[3]) / Rad;
         const bool solo = (pose.flags & TestPartner) != 0;
         const bool attachmentChanged = attachmentKnown_ &&
@@ -350,6 +439,7 @@ public:
             }
             return;
         }
+        if (native<BOOL>(N::IsDead, actor_)) return;
         if (const auto health = actorHealthPermille(actor_)) {
             if (*health < lastRemoteHealth_) {
                 if (network.queueEvent(EventKind::Damage, static_cast<i16>(*health), 0))
@@ -358,22 +448,34 @@ public:
                 lastRemoteHealth_ = *health;
             }
         }
-        if (pose.attachmentRevision) {
-            if (!mountPose || mountPose->model < 0 ||
-                !updateMount(now, *mountPose, relayedMount, attachmentChanged, local, path)) return;
-            if (!attached_) {
-                native<void>(N::ActorMountActor, actor_, mountActor_);
-                attached_ = true;
-                nextMountAttach_ = now + 500;
-            } else if (now >= nextMountAttach_ &&
-                       !native<BOOL>(N::IsRiding, actor_)) {
-                native<void>(N::ActorMountActor, actor_, mountActor_);
-                nextMountAttach_ = now + 500;
+        const bool horsePresent = mountPose && mountPose->model >= 0 &&
+            ((pose.attachmentRevision != 0) || (state.activity & HorsePresent));
+        if (horsePresent) {
+            if (!updateMount(now, *mountPose, relayedMount, attachmentChanged, local, path)) return;
+            if (pose.attachmentRevision) {
+                if (!attached_) {
+                    native<void>(N::ActorMountActor, actor_, mountActor_);
+                    attached_ = true;
+                    nextMountAttach_ = now + 500;
+                } else if (now >= nextMountAttach_ &&
+                           !native<BOOL>(N::IsRiding, actor_)) {
+                    native<void>(N::ActorMountActor, actor_, mountActor_);
+                    nextMountAttach_ = now + 500;
+                }
+                updateWeapon(now, state.weapon, (state.pose.flags & GoldWeapon) != 0);
+                lastAimYaw_ = pose.aimYaw;
+                lastAimPitch_ = pose.aimPitch;
+                lastAimFrom_ = dst;
+                firePendingShot(path);
+                return;
             }
-            updateWeapon(now, state.weapon, (state.pose.flags & GoldWeapon) != 0);
-            return;
+            if (attached_ && valid(actor_)) {
+                native<void>(N::ActorDismountNow, actor_);
+                attached_ = false;
+            }
+        } else if (attached_ || mountActor_) {
+            clearMount();
         }
-        if (attached_ || mountActor_) clearMount();
         const bool aims = (pose.flags & Aiming) && state.weapon >= 0;
         const bool frozen = (pose.flags & Frozen) != 0;
         const auto& velocity = state.pose.velocityCms;
@@ -382,7 +484,9 @@ public:
         const bool crouch = (state.activity & Crouched) != 0;
         const float errorSquared = finite(actual) ? distanceSquared(actual, dst) : 0.f;
         const float errorDist = std::sqrt(errorSquared);
-        constexpr float ExtremeDesync = 25.f;
+        constexpr float ExtremeDesync = 9.f;
+        const float localGap = finite(actual) ? std::sqrt(distanceSquared(actual, localPos)) : 99.f;
+        const bool contact = localGap < 1.45f;
         const bool snapped = errorSquared > ExtremeDesync * ExtremeDesync;
         if (snapped) {
             native<void>(N::ClearTask, actor_);
@@ -405,11 +509,11 @@ public:
             nextMove_ = now;
         }
         const float desiredSpeed = std::clamp(
-            speed + (errorDist > 0.45f ? errorDist * 1.4f : 0.f), 0.6f, 10.f);
+            speed + (errorDist > 0.45f ? errorDist * 1.8f : 0.f), 0.6f, 10.f);
         const int gait = crouch ? 1 : desiredSpeed > 3.8f ? 3 : desiredSpeed > 1.65f ? 2 : 1;
         const Vector3 lead{dst.x + vx * 0.40f, dst.y, dst.z + vz * 0.40f};
         const bool reissue = moves && (!moving_ || gait != gait_ || !hasTarget_ ||
-                                       now >= nextMove_ ||
+                                       now >= nextMove_ || errorDist > 1.0f ||
                                        distanceSquared(lead, moveTarget_) > 0.15f * 0.15f);
         if (reissue) {
             if (standing_) native<void>(N::ClearTask, actor_);
@@ -420,18 +524,21 @@ public:
             moveTarget_ = lead;
             gait_ = gait;
             hasTarget_ = true;
-            nextMove_ = now + 100;
+            nextMove_ = now + 80;
             standing_ = false;
         } else if (moves && std::abs(desiredSpeed - lastSpeed_) > 0.15f) {
             lastSpeed_ = desiredSpeed;
             native<void>(N::OverrideSpeed, actor_, lastSpeed_);
-        } else if (!moves && !standing_) {
+        } else if (!moves && !standing_ && !contact) {
             native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
             standing_ = true;
+        } else if (!moves && contact && standing_) {
+            native<void>(N::ClearTask, actor_);
+            standing_ = false;
         }
         moving_ = moves;
 
-        const float headingThreshold = moves && !aims ? 20.f : 0.5f;
+        const float headingThreshold = moves && !aims ? 8.f : 0.5f;
         if (!std::isfinite(lastHeading_) ||
             std::abs(std::remainder(heading - lastHeading_, 360.f)) > headingThreshold) {
             native<void>(N::SetHeading, actor_, heading, FALSE);
@@ -457,6 +564,9 @@ public:
             drawn_ = drawn;
         }
         const bool aiming = (pose.flags & Aiming) && weapon_ >= 0;
+        lastAimYaw_ = pose.aimYaw;
+        lastAimPitch_ = pose.aimPitch;
+        lastAimFrom_ = dst;
         if (aiming && now >= nextAim_) {
             nextAim_ = now + 83;
             const auto pitch = pose.aimPitch * Rad;
@@ -467,6 +577,16 @@ public:
             native<void>(N::AimAt, actor_, target.data(), 0.22f);
         }
         aiming_ = aiming;
+        firePendingShot(path);
+    }
+
+    // Wanted/bounty experiments. By default this only logs which faction the game gave the
+    // replica, because the faction decides whether hurting it counts as a crime. With
+    // [Law] ReplicaFaction=<id> in RDRCoop.ini the replica is moved to that faction, and with
+    // [Law] Dump=1 the valid faction ids are listed once ("*" = lawful to attack).
+    void configureLaw(int faction, bool dump) {
+        lawFaction_ = faction;
+        lawDump_ = dump;
     }
 
 private:
@@ -568,7 +688,7 @@ private:
         const float errorSquared = distanceSquared(actual, dst);
         const float errorDist = std::sqrt(errorSquared);
         const bool moves = speed > 0.30f || errorDist > 0.8f;
-        const bool snapped = errorSquared > 25.f * 25.f;
+        const bool snapped = errorSquared > 9.f * 9.f;
         if (snapped) {
             native<void>(N::ClearTask, mountActor_);
             mountMoving_ = mountStanding_ = false;
@@ -606,9 +726,10 @@ private:
     void clearActor() {
         clearMount();
         removeBlip();
-        if (valid(actor_) && !native<BOOL>(N::IsPlayer, actor_))
+        if (actor_ && actor_ != playerActor())
             native<void>(N::DestroyActor, actor_);
         actor_ = 0;
+        pendingShot_ = NoWeapon;
         model_ = variation_ = pendingModel_ = -1;
         weapon_ = NoWeapon;
         aiming_ = gold_ = moving_ = crouched_ = drawn_ = false;
@@ -651,17 +772,31 @@ private:
             }
         }
         const char* name = actor_ && alternate_ ? "RDRCoopRemoteA" : "RDRCoopRemoteB";
-        const auto spawned = native<Actor>(N::CreateActor, layout_, name, int(model),
-                                           Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
-        if (!valid(spawned) || spawned == local || native<BOOL>(N::IsPlayer, spawned)) {
+        Actor spawned{};
+        bool usedPlayerActor = false;
+        if (playerStoryModel(model)) {
+            spawned = native<Actor>(N::CreatePlayerActor, layout_, name, int(model),
+                                    Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f,
+                                    int(variation));
+            usedPlayerActor = valid(spawned) && spawned != local;
+            if (!usedPlayerActor) {
+                log(path, "Player replica spawn failed for %s. Handle %d; falling back",
+                    label, spawned);
+                spawned = 0;
+            }
+        }
+        if (!spawned) {
+            spawned = native<Actor>(N::CreateActor, layout_, name, int(model),
+                                    Vector2{dst.x, dst.y}, dst.z, Vector2{0, heading}, 0.f);
+        }
+        if (!valid(spawned) || spawned == local) {
             retry_ = now + 1000;
             log(path, "Remote spawn rejected for %s. Handle %d", label, spawned);
             return false;
         }
         // Variation is best effort. Destroying the actor and retrying because
         // the outfit did not read back exactly turned into an endless
-        // spawn/destroy loop for outfits this build cannot express (John
-        // Marston reads back model 172). Keep the actor and report once.
+        // spawn/destroy loop for outfits this build cannot express.
         if (outfit(spawned, int(model)) != variation)
             native<void>(N::SetVariation, spawned, int(variation));
         const int actualModel = native<int>(N::ActorEnum, spawned);
@@ -678,7 +813,10 @@ private:
         lastRemoteHealth_ = actorHealthPermille(actor_).value_or(1000);
         alternate_ = !alternate_;
         native<void>(N::Invulnerable, actor_, FALSE);
-        native<void>(N::AllowBump, actor_, FALSE);
+        native<void>(N::AllowBump, actor_, TRUE);
+        native<void>(N::CanBump, actor_, TRUE);
+        native<void>(N::NmBump, actor_, TRUE);
+        native<void>(N::AllowShooting, actor_, TRUE);
         native<void>(N::SetDrawActor, actor_, TRUE);
         native<void>(N::SetHeading, actor_, heading, FALSE);
         native<void>(N::ClearTask, actor_);
@@ -688,13 +826,46 @@ private:
         native<void>(N::TaskStandStill, actor_, -1.f, 0, 0);
         moving_ = false;
         standing_ = true;
+        const int playerFaction = native<int>(N::ActorFaction, local);
+        if (native<BOOL>(N::FactionValid, playerFaction))
+            native<void>(N::SetActorFaction, actor_, playerFaction);
         blip_ = native<Blip>(N::AddBlip, actor_, FriendBlip, 0.9f, 2, 0);
         if (blip_ && native<BOOL>(N::BlipValid, blip_)) native<void>(N::BlipName, blip_, tag);
         respawnAt_ = 0;
         nextDiag_ = now + 5000;
-        log(path, "Spawned %s (%d / %d) as handle %d, blip %d", label,
-            model, variation, actor_, blip_);
+        log(path, "Spawned %s (%d / %d) as handle %d, blip %d, player %d model %d faction %d%s",
+            label, model, variation, actor_, blip_,
+            native<BOOL>(N::IsPlayer, actor_) ? 1 : 0, native<int>(N::ActorEnum, actor_),
+            native<int>(N::ActorFaction, actor_), usedPlayerActor ? " via player actor" : "");
+        lawProbe(local, path);
         return true;
+    }
+
+    void lawProbe(Actor local, const std::filesystem::path& path) {
+        if (lawFaction_ >= 0 && native<BOOL>(N::FactionValid, lawFaction_)) {
+            native<void>(N::SetActorFaction, actor_, lawFaction_);
+            log(path, "Law: replica moved to faction %d ([Law] ReplicaFaction)", lawFaction_);
+        }
+        if (lawLogs_ >= 4) return;
+        ++lawLogs_;
+        const int replicaFaction = native<int>(N::ActorFaction, actor_);
+        const int playerFaction = native<int>(N::ActorFaction, local);
+        const auto lawful = [](int faction) {
+            return native<BOOL>(N::FactionValid, faction) ? native<int>(N::FactionLawful, faction) : -1;
+        };
+        log(path, "Law: replica faction %d (lawful to attack %d), player faction %d (lawful to attack %d)",
+            replicaFaction, lawful(replicaFaction), playerFaction, lawful(playerFaction));
+        if (lawDump_ && lawLogs_ == 1) {
+            char list[300]{};
+            std::size_t used = 0;
+            for (int id = 0; id < 48 && used + 6 < sizeof(list); ++id) {
+                if (!native<BOOL>(N::FactionValid, id)) continue;
+                const int lawfulToAttack = native<int>(N::FactionLawful, id);
+                used += static_cast<std::size_t>(
+                    sprintf_s(list + used, sizeof(list) - used, "%d%s ", id, lawfulToAttack ? "*" : ""));
+            }
+            log(path, "Law: valid factions (* = lawful to attack): %s", list);
+        }
     }
 
     void updateWeapon(u64 now, i16 weapon, bool gold) {
@@ -720,6 +891,30 @@ private:
         }
     }
 
+    void firePendingShot(const std::filesystem::path& path) {
+        if (pendingShot_ < 0) return;
+        if (!actor_ || !valid(actor_)) return;
+        if (native<BOOL>(N::IsDead, actor_)) {
+            pendingShot_ = NoWeapon;
+            return;
+        }
+        const int weapon = pendingShot_ >= 0 ? int(pendingShot_) : int(weapon_);
+        pendingShot_ = NoWeapon;
+        const int category = weaponCategory(weapon);
+        if (category < 0) {
+            log(path, "Replica shot skipped for weapon %d", weapon);
+            return;
+        }
+        const auto pitch = lastAimPitch_ * Rad;
+        const auto yaw = lastAimYaw_ * Rad;
+        NativeVector origin({lastAimFrom_.x, lastAimFrom_.y + 1.45f, lastAimFrom_.z});
+        NativeVector target({lastAimFrom_.x + std::cos(yaw) * std::cos(pitch) * 40.f,
+                             lastAimFrom_.y + 1.45f + std::sin(pitch) * 40.f,
+                             lastAimFrom_.z + std::sin(yaw) * std::cos(pitch) * 40.f});
+        native<void>(N::FireProjectile, actor_, category, 1.0f, origin.data(), target.data());
+        log(path, "Replica fired weapon %d category %d", weapon, category);
+    }
+
     Actor actor_{};
     Actor mountActor_{};
     Blip blip_{};
@@ -740,10 +935,16 @@ private:
     u64 requestAt_{}, retry_{}, nextAim_{}, nextEquip_{}, nextMove_{}, nextPosture_{}, nextDraw_{};
     u64 mountRequestAt_{}, mountRetry_{}, nextMountMove_{}, nextMountAttach_{};
     u64 respawnAt_{}, nextDiag_{}, nextSnapLog_{};
+    int lawFaction_{-1}, lawLogs_{};
+    bool lawDump_{};
     u16 attachmentRevision_{};
     u16 mountAttachmentRevision_{};
     bool attachmentKnown_{}, attached_{}, ownsMount_{}, mountMoving_{}, mountStanding_{};
     u16 lastRemoteHealth_{1000};
+    bool peerDown_{};
+    i16 pendingShot_{NoWeapon};
+    float lastAimYaw_{}, lastAimPitch_{};
+    Vector3 lastAimFrom_{};
 };
 
 class DoorSynchronizer {
@@ -802,6 +1003,10 @@ public:
                 if (found == observations_.end()) {
                     observations_.push_back({door, DoorDelta{0, {point.x, point.y, point.z},
                                                               locked, open}, now});
+                    if (locked || open) {
+                        DoorDelta delta{0, {point.x, point.y, point.z}, locked, open};
+                        network.queueDoor(delta);
+                    }
                     continue;
                 }
                 found->lastSeen = now;
@@ -1000,13 +1205,15 @@ private:
             const Actor actor = handles[static_cast<std::size_t>(i)];
             if (!actor || actor == local || !valid(actor) || native<BOOL>(N::IsPlayer, actor))
                 continue;
+            const int model = native<int>(N::ActorEnum, actor);
+            if (playerStoryModel(model)) continue;
             const auto point = position(actor);
             if (!finite(point)) continue;
             const float distance = distanceSquared(point, center);
             if (distance > 55.f * 55.f) continue;
             NpcSnapshot sample{};
             sample.id = static_cast<Entity>(actor);
-            sample.model = static_cast<i16>(native<int>(N::ActorEnum, actor));
+            sample.model = static_cast<i16>(model);
             if (!knownModel(sample.model)) continue;
             sample.variation = static_cast<i16>(
                 std::clamp(outfit(actor, sample.model), 0, 63));
@@ -1070,6 +1277,8 @@ private:
         npc.actor = actor;
         native<void>(N::SetVariation, actor, int(npc.variation));
         native<void>(N::Invulnerable, actor, FALSE);
+        native<void>(N::AllowBump, actor, TRUE);
+        native<void>(N::CanBump, actor, TRUE);
         native<void>(N::SetDrawActor, actor, TRUE);
         suppressAi(actor, true);
         native<void>(N::TaskStandStill, actor, -1.f, 0, 0);
@@ -1126,7 +1335,7 @@ private:
         if (!finite(target) || !finite(actual)) return;
         const float errorSquared = distanceSquared(actual, target);
         const float errorDist = std::sqrt(errorSquared);
-        const bool snapped = errorSquared > 25.f * 25.f;
+        const bool snapped = errorSquared > 9.f * 9.f;
         if (snapped) {
             native<void>(N::ClearTask, npc.actor);
             NativeVector destination(target);
@@ -1170,7 +1379,7 @@ private:
     }
 
     void clearActor(ReplicaNpc& npc) {
-        if (valid(npc.actor) && !native<BOOL>(N::IsPlayer, npc.actor))
+        if (npc.actor && !native<BOOL>(N::IsPlayer, npc.actor))
             native<void>(N::DestroyActor, npc.actor);
         npc.actor = 0;
         npc.moving = false;
@@ -1198,8 +1407,7 @@ private:
         nextCleanup_ = now + 250;
         const auto center = position(local);
         if (!finite(center)) return;
-        const Actor localMount = native<BOOL>(N::IsRiding, local)
-            ? native<Actor>(N::GetActorsHorse, local) : 0;
+        const Actor localMount = native<Actor>(N::GetActorsHorse, local);
         std::array<int, 256> handles{};
         const auto found = worldGetAllActors(handles.data(), static_cast<int>(handles.size()));
         const auto count = std::clamp(found, 0, static_cast<int>(handles.size()));
@@ -1207,7 +1415,8 @@ private:
             const Actor actor = handles[static_cast<std::size_t>(i)];
             if (!actor || !valid(actor) || actor == local || actor == localMount ||
                 actor == remotePlayer || actor == remoteMount ||
-                native<BOOL>(N::IsPlayer, actor) || ownsActor(actor))
+                native<BOOL>(N::IsPlayer, actor) || native<BOOL>(N::IsHorse, actor) ||
+                ownsActor(actor))
                 continue;
             const auto point = position(actor);
             if (!finite(point) || distanceSquared(point, center) > 85.f * 85.f) continue;
@@ -1264,7 +1473,8 @@ public:
                 found = replicas_.end();
             }
             if (found == replicas_.end()) {
-                const int object = findObject(sample.origin, sample.model);
+                int object = findObject(sample.origin, sample.model);
+                if (!object) object = findObject(sample.position, sample.model);
                 if (!object) continue;
                 PropReplica replica{};
                 replica.object = object;
@@ -1407,11 +1617,11 @@ private:
 
     int findObject(const Vec& origin, const std::array<char, PropModelNameBytes>& model) {
         Query query;
-        if (!openQuery(query, origin, {3.f, 3.f, 3.f})) return 0;
+        if (!openQuery(query, origin, {6.f, 6.f, 6.f})) return 0;
         const int count = std::clamp(native<int>(N::GetObjectSetSize, query.objectSet), 0, 512);
         const auto target = nativeVector(origin);
         int bestObject = 0;
-        float bestDistance = 2.5f * 2.5f;
+        float bestDistance = 4.5f * 4.5f;
         for (int i = 0; i < count; ++i) {
             const int object = native<int>(N::GetIndexedObjectInObjectSet, i, query.objectSet);
             if (!object || !native<BOOL>(N::ObjectValid, object) || objectInUse(object)) continue;
@@ -1499,6 +1709,7 @@ private:
     std::unordered_map<Entity, PropReplica> replicas_;
     Layout layout_{};
     u64 nextScan_{};
+    u64 nextMissLog_{};
     u32 generation_{};
 };
 
@@ -1507,9 +1718,11 @@ struct LocalAttachment {
     i16 model{NoMount};
     u16 revision{};
     bool mounted{};
+    bool called{};
 };
 
-std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachment) {
+std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachment,
+                             bool whistling = false) {
     if (!actor || !valid(actor)) return {};
     const auto entity = mode == Mode::Host ? 1u : 2u;
     const auto pose = capturePose(actor, entity);
@@ -1529,29 +1742,53 @@ std::optional<Sample> capture(Actor actor, Mode mode, LocalAttachment& attachmen
     const auto planar = std::hypot(sample.pose.velocityCms[0], sample.pose.velocityCms[2]) * 0.01f;
     if (planar > 3.8f) sample.activity |= Sprinting;
 
-    if (native<BOOL>(N::IsRiding, actor)) {
-        const auto mount = native<Actor>(N::GetActorsHorse, actor);
-        if (!valid(mount)) return {};
+    const auto owned = native<Actor>(N::GetActorsHorse, actor);
+    const bool riding = native<BOOL>(N::IsRiding, actor) != FALSE;
+    const auto ridden = riding ? native<Actor>(N::GetMount, actor) : 0;
+    // GET_ACTORS_HORSE is John's assigned horse. A stolen mount is GET_MOUNT.
+    const auto mount = horseAlive(ridden) ? ridden : owned;
+    const bool follow = horseAlive(owned) && native<BOOL>(N::HorseFollow, 0, owned);
+    if (attachment.mount && attachment.mount != mount) attachment.called = false;
+    if (riding || whistling || follow) attachment.called = true;
+    if (!horseAlive(mount)) attachment.called = false;
+    // John's war horse stays hidden until whistle, follow, or a stolen mount.
+    // After that, keep the same horse while it remains within 70 m.
+    const bool called = horseAlive(mount) && (riding || whistling || follow ||
+        (attachment.called &&
+         distanceSquared(position(actor), position(mount)) <= 70.f * 70.f));
+    if (called) {
         const auto mountModel = static_cast<i16>(native<int>(N::ActorEnum, mount));
         if (!knownModel(mountModel)) return {};
         if (!attachment.mounted || attachment.mount != mount || attachment.model != mountModel) {
             if (++attachment.revision == 0) ++attachment.revision;
         }
-        attachment.mounted = true;
+        attachment.mounted = riding;
         attachment.mount = mount;
         attachment.model = mountModel;
         const auto mountPose = capturePose(mount, entity);
-        if (!mountPose) return {};
-        sample.activity |= Mounted;
-        sample.mountModel = mountModel;
-        sample.mountId = static_cast<Entity>(mount);
-        sample.pose.attachmentRevision = attachment.revision;
-        sample.mountPose = *mountPose;
-        sample.mountPose.attachmentRevision = attachment.revision;
+        if (!mountPose) {
+            attachment.mounted = false;
+            attachment.mount = 0;
+            attachment.model = NoMount;
+        } else {
+            sample.mountModel = mountModel;
+            sample.mountId = static_cast<Entity>(mount);
+            sample.mountPose = *mountPose;
+            if (riding) {
+                sample.activity |= Mounted;
+                sample.pose.attachmentRevision = attachment.revision;
+                sample.mountPose.attachmentRevision = attachment.revision;
+            } else {
+                sample.activity |= HorsePresent;
+                sample.pose.attachmentRevision = 0;
+                sample.mountPose.attachmentRevision = 0;
+            }
+        }
     } else {
         attachment.mounted = false;
         attachment.mount = 0;
         attachment.model = NoMount;
+        attachment.called = false;
     }
     const auto weapon = native<int>(N::WeaponInHand, actor);
     if (weapon >= 0 && weapon <= 37 && knownWeapon(static_cast<i16>(weapon))) {
@@ -1646,6 +1883,122 @@ void nameTag(Actor actor, const char* text, const std::filesystem::path& logPath
 // polled with _IS_ANY_NAMED_SCRIPT_RUNNING. The built-in list comes from the PC scripts named in
 // recon/verified_sync_natives.md; [Probe] Scripts=a,b,c in RDRCoop.ini adds more. Nothing here
 // changes anything in the game.
+// Log-only network health meter. When someone reports "it shows up 30 seconds late", the
+// RDRCoop.log of the PC that sees the lag says whether the cause is the connection (gaps,
+// growing "queue"), the game itself (fps, frame hitches, idle frames) or the replica.
+class NetDiag {
+public:
+    static constexpr u64 ReportMs = 5000, HitchMs = 400, GapMs = 1000;
+    static constexpr int MaxLines = 1500;
+
+    struct Sample {
+        u64 now{};
+        bool connected{}, canPlay{}, replica{};
+        u64 receivedAt{};
+        u32 latestTick{}, sentTick{};
+    };
+
+    template<class Emit>
+    void update(const Sample& s, Emit&& emit) {
+        if (!s.connected) {
+            reset();
+            return;
+        }
+        if (!windowAt_) windowAt_ = s.now;
+        if (lastFrameAt_) {
+            const u64 dt = s.now - lastFrameAt_;
+            if (dt > maxFrame_) maxFrame_ = dt;
+            if (dt > HitchMs && lines_ < MaxLines) {
+                ++lines_;
+                char line[160]{};
+                sprintf_s(line, "Net t=%llu: frame hitch %llu ms", ull(s.now), ull(dt));
+                emit(line);
+            }
+        }
+        lastFrameAt_ = s.now;
+        ++frames_;
+        if (!s.canPlay) ++idleFrames_;
+        if (s.replica) ++replicaFrames_;
+
+        if (s.receivedAt && s.receivedAt != lastRx_) {
+            const u64 gap = lastRx_ ? s.receivedAt - lastRx_ : 0;
+            if (gap > maxRxGap_) maxRxGap_ = gap;
+            if (gapOpen_ && lines_ < MaxLines) {
+                ++lines_;
+                char line[160]{};
+                sprintf_s(line, "Net t=%llu: state packets are back after %llu ms", ull(s.now), ull(gap));
+                emit(line);
+            }
+            gapOpen_ = false;
+            ++rxBatches_;
+            lastRx_ = s.receivedAt;
+            const std::int32_t step = static_cast<std::int32_t>(s.latestTick - lastLatest_);
+            if (!haveTick_ || step < -1000 || step > 100000) {
+                haveTick_ = true;       // first packet, or the peer restarted its tick counter
+                baseRecv_ = s.receivedAt;
+                tickTotal_ = 0;
+                relMin_ = 0;
+                rel_ = 0;
+            } else {
+                if (step > 0) {
+                    tickTotal_ += static_cast<std::uint64_t>(step);
+                    ticksWindow_ += static_cast<std::uint64_t>(step);
+                }
+                // Arrival time minus the sender's own clock: it only grows when packets get
+                // stuck somewhere (the sender's tick clock is not affected by its frame rate).
+                rel_ = (static_cast<std::int64_t>(s.receivedAt) - static_cast<std::int64_t>(baseRecv_)) -
+                       static_cast<std::int64_t>(tickTotal_ * StateSendIntervalMs);
+                if (rel_ < relMin_) relMin_ = rel_;
+            }
+            lastLatest_ = s.latestTick;
+        } else if (lastRx_ && !gapOpen_ && s.now - lastRx_ > GapMs && lines_ < MaxLines) {
+            gapOpen_ = true;
+            ++lines_;
+            char line[160]{};
+            sprintf_s(line, "Net t=%llu: no state packet for more than %llu ms", ull(s.now), ull(GapMs));
+            emit(line);
+        }
+
+        if (s.now - windowAt_ >= ReportMs && lines_ < MaxLines) {
+            ++lines_;
+            const double secs = static_cast<double>(s.now - windowAt_) / 1000.0;
+            const unsigned idle = frames_ ? static_cast<unsigned>(idleFrames_ * 100 / frames_) : 0u;
+            const unsigned withReplica = frames_ ? static_cast<unsigned>(replicaFrames_ * 100 / frames_) : 0u;
+            char line[300]{};
+            sprintf_s(line,
+                "Net t=%llu: fps %.1f frameMax %llums idle %u%% replica %u%% rx %.1f/s rxGapMax %llums "
+                "ticks %.1f/s queue %lldms latest %u sent %u",
+                ull(s.now), frames_ / secs, ull(maxFrame_), idle, withReplica, rxBatches_ / secs,
+                ull(maxRxGap_), ticksWindow_ / secs, static_cast<long long>(rel_ - relMin_),
+                s.latestTick, s.sentTick);
+            emit(line);
+            windowAt_ = s.now;
+            frames_ = idleFrames_ = replicaFrames_ = rxBatches_ = 0;
+            ticksWindow_ = 0;
+            maxFrame_ = maxRxGap_ = 0;
+        }
+    }
+
+private:
+    static unsigned long long ull(u64 v) { return static_cast<unsigned long long>(v); }
+    void reset() {
+        windowAt_ = lastFrameAt_ = lastRx_ = baseRecv_ = 0;
+        frames_ = idleFrames_ = replicaFrames_ = rxBatches_ = 0;
+        ticksWindow_ = tickTotal_ = 0;
+        maxFrame_ = maxRxGap_ = 0;
+        lastLatest_ = 0;
+        rel_ = relMin_ = 0;
+        haveTick_ = gapOpen_ = false;
+    }
+
+    u64 windowAt_{}, lastFrameAt_{}, lastRx_{}, baseRecv_{}, maxFrame_{}, maxRxGap_{};
+    std::uint64_t frames_{}, idleFrames_{}, replicaFrames_{}, rxBatches_{}, ticksWindow_{}, tickTotal_{};
+    std::int64_t rel_{}, relMin_{};
+    u32 lastLatest_{};
+    int lines_{};
+    bool haveTick_{}, gapOpen_{};
+};
+
 class MissionProbe {
 public:
     struct Sample {
@@ -1665,7 +2018,10 @@ public:
             "tumbleweed", "agaveviejo", "fivefingerfillet", "fivefingerfillet_esc_teleport", "dueling",
             "wrestlebull", "passenger_camp", "train_brain", "event_tes_boss", "doorkick", "rcm_bonnie1",
             "rcm_bonnie2", "rcm_merchant2", "rcm_water3", "rcm_lights4", "campfire04_gringo",
-            "campfire05_gringo", "traincarbox01_gringo"};
+            "campfire05_gringo", "traincarbox01_gringo",
+            "armadillo", "armadillo_escort", "ridgewood", "ridgewood_farm", "blackwater",
+            "beecher", "macfarlane", "macfarlanes", "gaptooth", "tumbleweed_bounty",
+            "fortmercer", "escalera", "chuparall", "tesoro", "nosalida_escort"};
         names_.clear();
         running_.clear();
         for (const char* name : defaults) add(name);
@@ -1684,31 +2040,43 @@ public:
 
     std::size_t count() const { return names_.size(); }
 
+    const char* activeCampaign() const {
+        for (std::size_t i = 0; i < names_.size(); ++i) {
+            if (running_[i] > 0 && names_[i] != "pause" && names_[i] != "pressstart" &&
+                names_[i] != "pr_end")
+                return names_[i].c_str();
+        }
+        return "";
+    }
+
     template <class Running, class Emit>
     void update(const Sample& s, Running&& isRunning, Emit&& emit) {
-        if (lines_ >= MaxLines) return;
-        if (!seen_) {
-            seen_ = true;
-            out(emit, s, "start: actor %d dead %d cutscene %d controllable %d faded %d paused %d",
-                s.local, s.dead ? 1 : 0, s.cutscene ? 1 : 0, s.controllable ? 1 : 0,
-                s.faded ? 1 : 0, s.paused ? 1 : 0);
-        } else {
-            if (s.local != prev_.local) out(emit, s, "player actor %d -> %d", prev_.local, s.local);
-            if (s.local && s.local == prev_.local) {
-                const float dx = s.pos.x - prev_.pos.x, dy = s.pos.y - prev_.pos.y,
-                            dz = s.pos.z - prev_.pos.z;
-                const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                if (dist > JumpMeters)
-                    out(emit, s, "position jump %.0f m from (%.0f,%.0f,%.0f)", dist, prev_.pos.x,
-                        prev_.pos.y, prev_.pos.z);
+        const bool logLines = lines_ < MaxLines;
+        if (logLines) {
+            if (!seen_) {
+                seen_ = true;
+                out(emit, s, "start: actor %d dead %d cutscene %d controllable %d faded %d paused %d",
+                    s.local, s.dead ? 1 : 0, s.cutscene ? 1 : 0, s.controllable ? 1 : 0,
+                    s.faded ? 1 : 0, s.paused ? 1 : 0);
+            } else {
+                if (s.local != prev_.local) out(emit, s, "player actor %d -> %d", prev_.local, s.local);
+                if (s.local && s.local == prev_.local) {
+                    const float dx = s.pos.x - prev_.pos.x, dy = s.pos.y - prev_.pos.y,
+                                dz = s.pos.z - prev_.pos.z;
+                    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (dist > JumpMeters)
+                        out(emit, s, "position jump %.0f m from (%.0f,%.0f,%.0f)", dist, prev_.pos.x,
+                            prev_.pos.y, prev_.pos.z);
+                }
+                if (s.dead != prev_.dead) out(emit, s, "player %s", s.dead ? "DEAD" : "alive again");
+                if (s.cutscene != prev_.cutscene) out(emit, s, "cutscene %s", s.cutscene ? "on" : "off");
+                if (s.controllable != prev_.controllable)
+                    out(emit, s, "player control %s", s.controllable ? "on" : "off");
+                if (s.faded != prev_.faded) out(emit, s, "screen %s", s.faded ? "faded out" : "visible");
+                if (s.paused != prev_.paused) out(emit, s, "game %s", s.paused ? "paused" : "resumed");
             }
-            if (s.dead != prev_.dead) out(emit, s, "player %s", s.dead ? "DEAD" : "alive again");
-            if (s.cutscene != prev_.cutscene) out(emit, s, "cutscene %s", s.cutscene ? "on" : "off");
-            if (s.controllable != prev_.controllable)
-                out(emit, s, "player control %s", s.controllable ? "on" : "off");
-            if (s.faded != prev_.faded) out(emit, s, "screen %s", s.faded ? "faded out" : "visible");
-            if (s.paused != prev_.paused) out(emit, s, "game %s", s.paused ? "paused" : "resumed");
         }
+        seen_ = true;
         prev_ = s;
         if (!polled_ || s.now - lastPoll_ >= PollMs) {
             polled_ = true;
@@ -1716,10 +2084,14 @@ public:
             for (std::size_t i = 0; i < names_.size(); ++i) {
                 const signed char now = isRunning(names_[i]) ? 1 : 0;
                 if (now == running_[i]) continue;
-                if (running_[i] < 0) {
-                    if (now) out(emit, s, "script \"%s\" already running", names_[i].c_str());
-                } else {
-                    out(emit, s, "script \"%s\" %s", names_[i].c_str(), now ? "STARTED" : "ended");
+                if (logLines) {
+                    if (running_[i] < 0) {
+                        if (now) out(emit, s, "script \"%s\" already running", names_[i].c_str());
+                    } else {
+                        out(emit, s, "script \"%s\" %s", names_[i].c_str(), now ? "STARTED" : "ended");
+                        if (now && names_[i] != "pause" && names_[i] != "pressstart")
+                            out(emit, s, "campaign candidate \"%s\"", names_[i].c_str());
+                    }
                 }
                 running_[i] = now;
             }
@@ -1762,6 +2134,11 @@ private:
     bool seen_{}, polled_{};
 };
 
+bool& resumeOnline() {
+    static bool value{};
+    return value;
+}
+
 class Gameplay {
 public:
     explicit Gameplay(std::filesystem::path game)
@@ -1785,6 +2162,12 @@ public:
             static_cast<int>(GetPrivateProfileIntA("Pause", "Mode", 2, ini_.c_str())), 0, 2);
         log(log_, "Pause mode %d (0 = game default, 1 = no pause while online, 2 = keep the world running)",
             pauseMode_);
+        netDiagEnabled_ = GetPrivateProfileIntA("Diag", "Net", 1, ini_.c_str()) != 0;
+        const int lawFaction = static_cast<int>(GetPrivateProfileIntA("Law", "ReplicaFaction", -1, ini_.c_str()));
+        const bool lawDump = GetPrivateProfileIntA("Law", "Dump", 0, ini_.c_str()) != 0;
+        replica_.configureLaw(lawFaction, lawDump);
+        log(log_, "Network diagnostics %s ([Diag] Net=0 turns it off); law experiments: faction %d, dump %d",
+            netDiagEnabled_ ? "on" : "off", lawFaction, lawDump ? 1 : 0);
         probeEnabled_ = GetPrivateProfileIntA("Probe", "Missions", 1, ini_.c_str()) != 0;
         std::array<char, 512> probeScripts{};
         GetPrivateProfileStringA("Probe", "Scripts", "", probeScripts.data(),
@@ -1794,6 +2177,11 @@ public:
             probeEnabled_ ? "on" : "off", probe_.count());
         log(log_, "Activated ScriptHook callback on target build %lu",
             static_cast<unsigned long>(TargetBuild));
+        log(log_, "Fame syncs from the host. Money, honor, bounty and wanted stay local.");
+        if (resumeOnline() && network_.mode() == Mode::Offline &&
+            network_.open(Mode::Guest, server_.c_str())) {
+            log(log_, "Reconnecting %s:%hu after script restart", server_.c_str(), Port);
+        }
     }
 
     void frame(std::span<const DWORD> keys, u64 now) {
@@ -1820,7 +2208,7 @@ public:
             }
         }
         const bool canPlay = local && !cutscene && !paused;
-        if (probeEnabled_) {
+        {
             MissionProbe::Sample sample{};
             sample.now = now;
             sample.local = local;
@@ -1838,22 +2226,44 @@ public:
                 [](const std::string& name) {
                     return native<BOOL>(N::NamedScriptRunning, name.c_str()) != FALSE;
                 },
-                [this](const char* line) { log(log_, "%s", line); });
+                [this](const char* line) {
+                    if (probeEnabled_) log(log_, "%s", line);
+                });
         }
         const auto previous = active_;
         if (local) {
             active_ = characterOf(local);
+            if (saveGap_) {
+                saveGap_ = false;
+                log(log_, "Save/load: local actor restored, session kept");
+            }
         } else {
             active_ = NoCharacter;
             requested_ = NoCharacter;
+            if (lastLocal_ && network_.mode() != Mode::Offline && !saveGap_) {
+                saveGap_ = true;
+                log(log_, "Save/load: local actor lost, keeping the co-op session");
+            }
             if (replica_.actor()) replica_.reset();
+        }
+        if (network_.mode() != Mode::Offline && network_.timedOut() && now >= nextReconnectLog_) {
+            nextReconnectLog_ = now + 4000;
+            log(log_, "Reconnect: still waiting for %s:%hu", server_.c_str(), Port);
+        }
+        if (canPlay && network_.connected() && (GetAsyncKeyState('H') & 1) && !uiCapturesInput()) {
+            whistleUntil_ = now + 20000;
+            network_.queueEvent(EventKind::Whistled, 0, 0);
+            log(log_, "Whistle: calling horse");
         }
         if (local) {
             const bool dead = native<BOOL>(N::IsDead, local) != FALSE;
             if (dead && !localDead_) network_.queueEvent(EventKind::Died, 0, 0);
             localDead_ = dead;
+            const bool shooting = native<BOOL>(N::IsShooting, local) != FALSE ||
+                                  native<BOOL>(N::BlindFiring, local) != FALSE ||
+                                  native<BOOL>(N::LeftMouse) != FALSE;
             if (network_.connected() && now >= nextShotEvent_ && !uiCapturesInput() &&
-                weaponDrawn(local) && native<BOOL>(N::LeftMouse)) {
+                weaponDrawn(local) && shooting) {
                 const auto weapon = native<int>(N::WeaponInHand, local);
                 if (knownWeapon(static_cast<i16>(weapon))) {
                     nextShotEvent_ = now + 120;
@@ -1880,8 +2290,19 @@ public:
 
         syncHealth(local, now);
         network_.poll(now, local && !cutscene && network_.mode() != Mode::Offline
-            ? capture(local, network_.mode(), attachment_) : std::nullopt);
+            ? capture(local, network_.mode(), attachment_, now < whistleUntil_) : std::nullopt);
         ingest();
+        if (netDiagEnabled_) {
+            NetDiag::Sample diag{};
+            diag.now = now;
+            diag.connected = network_.connected();
+            diag.canPlay = canPlay;
+            diag.replica = replica_.actor() != 0;
+            diag.receivedAt = network_.receivedAt();
+            diag.latestTick = network_.latestTick();
+            diag.sentTick = network_.sentTick();
+            netDiag_.update(diag, [this](const char* line) { log(log_, "%s", line); });
+        }
         if (doorSyncEnabled_) {
             doors_.apply(now, network_);
             doors_.scan(local, now, network_);
@@ -2139,8 +2560,11 @@ private:
             return;
         }
         feedback_.clear();
-        if (network_.mode() != Mode::Offline) network_.close();
-        else if (network_.open(Mode::Guest, server_.c_str())) {
+        if (network_.mode() != Mode::Offline) {
+            resumeOnline() = false;
+            network_.close();
+        } else if (network_.open(Mode::Guest, server_.c_str())) {
+            resumeOnline() = true;
             log(log_, "Connecting %s:%hu", server_.c_str(), Port);
         } else {
             log(log_, "Winsock error %d for %s:%hu", network_.error(), server_.c_str(), Port);
@@ -2194,13 +2618,16 @@ private:
         switch (event.kind) {
             case EventKind::ShotFired:
                 shotFlash_ = now + 1200;
+                replica_.noteShot(event.first);
                 if (now >= nextShotLog_) {
                     nextShotLog_ = now + 1000;
-                    log(log_, "Peer fired weapon %d", int(event.first));
+                    log(log_, "Peer fired weapon %d (t=%llu)", int(event.first),
+                        static_cast<unsigned long long>(now));
                 }
                 break;
             case EventKind::Health:
                 remoteHealth_ = static_cast<u16>(event.first);
+                replica_.setPeerDown(*remoteHealth_ == 0);
                 remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
                 break;
             case EventKind::Damage:
@@ -2209,10 +2636,15 @@ private:
                                               static_cast<u16>(event.first));
                 break;
             case EventKind::Died:
-                log(log_, "Peer died");
+                log(log_, "Peer died (t=%llu)", static_cast<unsigned long long>(now));
                 feedback_ = "Player 2 is down.";
                 remoteHealth_ = 0;
+                replica_.setPeerDown(true);
                 remoteHealthPending_ = !replica_.applyHealth(0);
+                break;
+            case EventKind::Whistled:
+                peerWhistleUntil_ = now + 20000;
+                log(log_, "Peer whistled for a horse");
                 break;
             default: break;
         }
@@ -2253,6 +2685,19 @@ private:
         WorldState world{};
         world.timeOfDay = static_cast<u32>(time);
         world.weather = static_cast<u8>(weather);
+        if (const auto fame = readFame()) world.fame = *fame;
+        const char* mission = probe_.activeCampaign();
+        if (mission[0]) {
+            campaignName_ = mission;
+            world.campaign = localDead_ ? CampaignFailed : CampaignStarted;
+        } else if (!campaignName_.empty()) {
+            world.campaign = CampaignEnded;
+        }
+        if (!campaignName_.empty()) {
+            const auto n = std::min(campaignName_.size(), CampaignNameBytes - 1);
+            std::memcpy(world.campaignName.data(), campaignName_.data(), n);
+        }
+        if (!mission[0] && world.campaign == CampaignEnded) campaignName_.clear();
         network_.submitWorld(world);
     }
 
@@ -2264,6 +2709,27 @@ private:
             native<void>(N::SetWeather, int(world->weather), 3);
             appliedWeather_ = int(world->weather);
             log(log_, "World sync: weather %d", appliedWeather_);
+        }
+        if (!network_.worldAuthority() && world->fame >= 0 && world->fame != appliedFame_) {
+            writeFame(world->fame);
+            appliedFame_ = world->fame;
+            log(log_, "World sync: fame %d (money/honor/bounty unchanged)", appliedFame_);
+        }
+        if (world->campaign != appliedCampaign_ ||
+            std::strncmp(world->campaignName.data(), appliedCampaignName_.data(),
+                         CampaignNameBytes) != 0) {
+            appliedCampaign_ = world->campaign;
+            appliedCampaignName_ = world->campaignName;
+            const char* label = world->campaign == CampaignStarted ? "started" :
+                                world->campaign == CampaignFailed ? "failed" :
+                                world->campaign == CampaignEnded ? "ended" : "idle";
+            log(log_, "Campaign %s \"%s\"", label, world->campaignName.data());
+            if (world->campaign == CampaignStarted)
+                feedback_ = "Host mission started.";
+            else if (world->campaign == CampaignFailed)
+                feedback_ = "Host mission failed.";
+            else if (world->campaign == CampaignEnded)
+                feedback_ = "Host mission ended.";
         }
         const int hostMinutes = native<int>(N::TimeMinutes, int(world->timeOfDay));
         const int localMinutes = native<int>(N::TimeMinutes, native<int>(N::GetTimeOfDay));
@@ -2298,6 +2764,17 @@ private:
         if (network_.connected() != lastConnected_) {
             lastConnected_ = network_.connected();
             log(log_, lastConnected_ ? "Peer connected" : "Peer disconnected or timed out");
+            if (lastConnected_) {
+                resumeOnline() = true;
+                if (!statsLogged_) {
+                    statsLogged_ = true;
+                    const auto money = readStoryStat(StatMoney);
+                    const auto honor = readStoryStat(StatHonor);
+                    const auto fame = readFame();
+                    log(log_, "Local stats money %.0f honor %.0f fame %d; bounty/wanted stay local",
+                        money ? *money : -1.f, honor ? *honor : -1.f, fame ? int(*fame) : -1);
+                }
+            }
         }
         for (const auto& received : network_.takeReceived()) {
             const auto& sample = received.sample;
@@ -2309,7 +2786,7 @@ private:
             remoteVariation_ = sample.variation;
             if (history_.push(sample.tick, sample.pose)) {
                 serial_ = sample.tick;
-                if (sample.activity & Mounted)
+                if ((sample.activity & Mounted) || (sample.activity & HorsePresent))
                     mountHistory_.push(sample.tick, sample.mountPose, sample.mountModel);
                 else
                     mountHistory_.clear();
@@ -2320,7 +2797,13 @@ private:
     void render(Actor local, u64 now) {
         const auto& state = network_.remote();
         if (!state || !serial_ || now - network_.receivedAt() > 900) {
-            if (replica_.actor()) replica_.reset();
+            if (replica_.dead()) return;
+            if (replica_.actor()) {
+                log(log_, "Net t=%llu: replica hidden, no state packet for %llu ms",
+                    static_cast<unsigned long long>(now),
+                    static_cast<unsigned long long>(now - network_.receivedAt()));
+                replica_.reset();
+            }
             return;
         }
         // Render on the peer's own tick with a playout delay, instead of on
@@ -2332,8 +2815,17 @@ private:
         const auto pose = history_.sample(tick, fraction, step);
         if (!pose) return;
         std::optional<RenderPose> mountPose;
-        if (pose->attachmentRevision) {
+        const bool horseVisible = pose->attachmentRevision ||
+            (state->activity & HorsePresent) || now < peerWhistleUntil_;
+        if (horseVisible) {
             mountPose = mountHistory_.sample(tick, fraction, step);
+            if (!mountPose && now < peerWhistleUntil_) {
+                RenderPose fallback = *pose;
+                fallback.model = JohnsWarHorse;
+                fallback.attachmentRevision = 0;
+                fallback.position[0] += 1.6f;
+                mountPose = fallback;
+            }
             if (!mountPose) return;
         }
         const std::string remoteTag = (state->pose.flags & TestPartner)
@@ -2342,12 +2834,21 @@ private:
         auto renderedState = *state;
         if (pose->attachmentRevision) renderedState.activity |= Mounted;
         else renderedState.activity &= static_cast<u16>(~Mounted);
+        if (horseVisible && !pose->attachmentRevision)
+            renderedState.activity |= HorsePresent;
         const Actor relayedMount = renderedState.mountId
             ? npcs_.actorFor(renderedState.mountId) : 0;
+        replica_.setPeerDown(remoteHealth_ && *remoteHealth_ == 0);
         replica_.update(now, *pose, mountPose ? &*mountPose : nullptr, renderedState,
                         local, relayedMount, position(local), network_, tag, log_);
         if (remoteHealthPending_ && replica_.actor())
             remoteHealthPending_ = !replica_.applyHealth(*remoteHealth_);
+        if (replica_.dead() && remoteHealth_ && *remoteHealth_ > 0) {
+            log(log_, "Replica died locally while peer health is %u; respawning",
+                static_cast<unsigned>(*remoteHealth_));
+            replica_.reset();
+            remoteHealthPending_ = true;
+        }
         nameTag(replica_.actor(), tag, log_, local);
     }
 
@@ -2463,8 +2964,15 @@ private:
     bool gameInputLocked_{}, playerWasControllable_{};
     int pauseMode_{2}, pauseLogs_{}, pauseTransitionLogs_{};
     bool lastPausedRaw_{};
-    bool probeEnabled_{true};
+    bool probeEnabled_{true}, netDiagEnabled_{true};
     MissionProbe probe_;
+    NetDiag netDiag_;
+    bool saveGap_{}, statsLogged_{};
+    u64 whistleUntil_{}, peerWhistleUntil_{}, nextReconnectLog_{};
+    i16 appliedFame_{-1};
+    u8 appliedCampaign_{CampaignIdle};
+    std::array<char, CampaignNameBytes> appliedCampaignName_{};
+    std::string campaignName_;
 };
 
 std::mutex keyMutex;

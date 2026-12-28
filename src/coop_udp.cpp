@@ -215,6 +215,7 @@ struct UdpSession::State {
             host = data.host;
             worldAuthority = data.serial == 1;
             lastPacket = now;
+            timedOut = false;
             if (!connected) send(peer, {Message::Spawn, guest, host, 0, 0, {}, 0, {}});
             connected = true;
             return;
@@ -228,6 +229,7 @@ struct UdpSession::State {
             if (mode == Mode::Host || connected) {
                 lastPacket = now;
                 connected = true;
+                timedOut = false;
             }
             return;
         }
@@ -288,6 +290,7 @@ struct UdpSession::State {
             seen = true;
             receiveTime = lastPacket = now;
             connected = true;
+            timedOut = false;
             peerAck = data.ackEvent;
             for (auto it = outbox.begin(); it != outbox.end();)
                 it = acked(it->event.id, peerAck) ? outbox.erase(it) : it + 1;
@@ -424,9 +427,10 @@ void UdpSession::poll(u64 now, const std::optional<Sample>& local) {
     if (s.mode == Mode::Guest && !s.connected) {
         if (!s.joinStarted) s.joinStarted = now;
         if (now - *s.joinStarted >= ConnectTimeoutMs) {
-            close();
+            // Keep the socket open and keep sending Hello. A save, a ScriptHook
+            // restart, or a late relay used to drop the session for good.
             s.timedOut = true;
-            return;
+            s.joinStarted = now;
         }
     }
     if (s.mode == Mode::Guest && (!s.connected || !local) && now >= s.nextHello && s.guest) {
